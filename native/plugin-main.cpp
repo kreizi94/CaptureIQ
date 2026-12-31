@@ -21,8 +21,19 @@
 #include <QJsonDocument>
 #include <QDesktopServices>
 #include <QUrl>
-#include <QMenu>
-#include <QAction>
+#include <QDockWidget>
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QNetworkReply>
+#ifndef CAPTUREIQ_BUILD
+#define CAPTUREIQ_BUILD 0
+#endif
+#ifndef CAPTUREIQ_BUILD_ATTEMPT
+#define CAPTUREIQ_BUILD_ATTEMPT 0
+#endif
+#ifndef CAPTUREIQ_VERSION
+#define CAPTUREIQ_VERSION "0.6.2-dev"
+#endif
 #include "../src/source_selection.hpp"
 
 OBS_DECLARE_MODULE()
@@ -82,6 +93,46 @@ class ShortsDock final : public QWidget {
     static constexpr const char* layoutKey="captureiq_shorts_layout_v1";
     QLabel* status_;
     QTimer* timer_;
+    QLabel* updateLink_{};
+    QNetworkAccessManager* updateNetwork_{};
+    QTimer* updateTimer_{};
+    QString updateTag_;
+    bool updateInFlight_{};
+    bool dockTabActive_{true};
+    void syncPreview() {
+        const bool active=preview_->isChecked() && dockTabActive_ && isVisible();
+        if(active){stack_->setCurrentIndex(1);canvas_->setPreview(true);}
+        else{canvas_->setPreview(false);stack_->setCurrentIndex(0);}
+    }
+    void checkForUpdate() {
+        if(updateInFlight_)return;
+        updateInFlight_=true;
+        QNetworkRequest request(QUrl("https://raw.githubusercontent.com/kreizi94/CaptureIQ-Updates/main/latest.json"));
+        request.setTransferTimeout(10000);
+        request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,QNetworkRequest::AlwaysNetwork);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
+        auto* reply=updateNetwork_->get(request);
+        connect(reply,&QNetworkReply::finished,this,[this,reply]{
+            updateInFlight_=false;
+            const auto body=reply->readAll();
+            if(reply->error()==QNetworkReply::NoError && body.size()<=4096){
+                QJsonParseError error{};
+                const auto doc=QJsonDocument::fromJson(body,&error);
+                if(error.error==QJsonParseError::NoError && doc.isObject()){
+                    const auto obj=doc.object();
+                    const int build=obj.value("build").toInt(-1);
+                    const int attempt=obj.value("attempt").toInt(-1);
+                    if(build>0 && attempt>0){
+                        const bool newer=build>CAPTUREIQ_BUILD ||
+                            (build==CAPTUREIQ_BUILD && attempt>CAPTUREIQ_BUILD_ATTEMPT);
+                        updateTag_=newer?QStringLiteral("macos-dev-%1-%2").arg(build).arg(attempt):QString{};
+                        updateLink_->setVisible(newer);
+                    }
+                }
+            }
+            reply->deleteLater();
+        });
+    }
     static constexpr int videoRole=Qt::UserRole+1;
     bool isVideo(int row) const {
         return row>=0 && row<layers_->count() && layers_->item(row)->data(videoRole).toBool();
@@ -130,24 +181,32 @@ public:
         layout->setContentsMargins(6,6,6,6);
         layout->setSpacing(6);
         auto* header=new QHBoxLayout;
-        header->addWidget(new QLabel(tr("9:16 · 1080 × 1920"),this));
+        auto* format=new QLabel(tr("9:16 · 1080 × 1920"),this);
+        format->setToolTip(tr("CaptureIQ Shorts %1 (Build %2.%3)").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
+        header->addWidget(format);
         header->addStretch();
         preview_=new QPushButton(tr("Vorschau starten"),this);
         preview_->setCheckable(true);
         header->addWidget(preview_);
-        auto* updates=new QPushButton(tr("Updates"),this);
-        auto* updateMenu=new QMenu(updates);
-        auto* version=updateMenu->addAction(tr("Installiert: 0.6.1-dev"));
-        version->setEnabled(false);
-        auto* builds=updateMenu->addAction(tr("Installer herunterladen"));
-        connect(builds,&QAction::triggered,this,[]{
-            QDesktopServices::openUrl(QUrl("https://github.com/kreizi94/CaptureIQ/releases"));
-        });
-
-        updates->setMenu(updateMenu);
-        header->addWidget(updates);
-
         layout->addLayout(header);
+        updateLink_=new QLabel(this);
+        updateLink_->setText(QStringLiteral("<a href=\"update\">%1</a>").arg(tr("Update verfügbar, jetzt aktualisieren").toHtmlEscaped()));
+        updateLink_->setTextFormat(Qt::RichText);
+        updateLink_->setTextInteractionFlags(Qt::LinksAccessibleByMouse|Qt::LinksAccessibleByKeyboard);
+        updateLink_->setOpenExternalLinks(false);
+        updateLink_->setWordWrap(true);
+        updateLink_->hide();
+        layout->addWidget(updateLink_);
+        connect(updateLink_,&QLabel::linkActivated,this,[this](const QString&){
+            if(updateTag_.isEmpty())return;
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kreizi94/CaptureIQ/releases/download/%1/CaptureIQ-Shorts-macOS-arm64.pkg").arg(updateTag_)));
+        });
+        updateNetwork_=new QNetworkAccessManager(this);
+        updateTimer_=new QTimer(this);
+        updateTimer_->setInterval(30*60*1000);
+        connect(updateTimer_,&QTimer::timeout,this,[this]{checkForUpdate();});
+        updateTimer_->start();
+        QTimer::singleShot(0,this,[this]{checkForUpdate();});
         auto* portrait=new PortraitHost(this);
         stack_=portrait->stack();
         auto* paused=new QLabel(tr("Vorschau pausiert"),stack_);
@@ -192,8 +251,7 @@ public:
         status_=new QLabel(tr("Layout-Test · Keine zusätzliche Aufnahme"),this);
         status_->setWordWrap(true);layout->addWidget(status_);
         connect(preview_,&QPushButton::toggled,this,[this](bool on){
-            if(on){stack_->setCurrentIndex(1);canvas_->setPreview(true);}
-            else{canvas_->setPreview(false);stack_->setCurrentIndex(0);}
+            syncPreview();
             preview_->setText(on?tr("Vorschau pausieren"):tr("Vorschau starten"));
         });
         connect(add_,&QPushButton::clicked,this,[this]{
@@ -347,11 +405,31 @@ public:
         // Cleanup occurs after the old scene collection was unloaded.
         ready_=false;pending_=false;savedJson_.clear();clearLayout();
     }
-    void shutdown(){timer_->stop();canvas_->shutdown();}
+    void bindDockVisibility() {
+        // QDockWidget::visibilityChanged also fires when a tabified dock is
+        // selected/deselected, unlike QWidget::isVisible() on all platforms.
+        for(auto* parent=parentWidget();parent;parent=parent->parentWidget()){
+            if(auto* container=qobject_cast<QDockWidget*>(parent)){
+                dockTabActive_=container->isVisible();
+                connect(container,&QDockWidget::visibilityChanged,this,[this](bool visible){
+                    dockTabActive_=visible;
+                    if(!visible){canvas_->setPreview(false);stack_->setCurrentIndex(0);}
+                    else QTimer::singleShot(0,this,[this]{syncPreview();});
+                });
+                break;
+            }
+        }
+        syncPreview();
+    }
+    void shutdown(){timer_->stop();updateTimer_->stop();canvas_->shutdown();}
 protected:
-    void showEvent(QShowEvent* e) override{QWidget::showEvent(e);refresh();timer_->start();}
+    void showEvent(QShowEvent* e) override{
+        QWidget::showEvent(e);refresh();timer_->start();
+        QTimer::singleShot(0,this,[this]{syncPreview();});
+    }
     void hideEvent(QHideEvent* e) override{
-        timer_->stop();preview_->setChecked(false);QWidget::hideEvent(e);
+        timer_->stop();canvas_->setPreview(false);stack_->setCurrentIndex(0);
+        QWidget::hideEvent(e);
     }
 };
 QPointer<ShortsDock> dock;
@@ -385,6 +463,7 @@ bool obs_module_load(void) {
         return false;
     }
     added=true;
+    dock->bindDockVisibility();
     obs_frontend_add_event_callback(frontendEvent,nullptr);
     obs_frontend_add_save_callback(collectionSave,nullptr);
     return true;

@@ -7,7 +7,7 @@
   <choice id="captureiq" title="CaptureIQ Shorts" visible="false">
     <pkg-ref id="org.captureiq.shorts.pkg"/>
   </choice>
-  <pkg-ref id="org.captureiq.shorts.pkg" version="0.6.1">CaptureIQ-component.pkg</pkg-ref>
+  <pkg-ref id="org.captureiq.shorts.pkg" version="0.6.2">CaptureIQ-component.pkg</pkg-ref>
   <pkg-ref id="org.captureiq.shorts.pkg">
     <must-close><app id="com.obsproject.obs-studio"/></must-close>
   </pkg-ref>
