@@ -58,7 +58,7 @@ jobs:
           binary="$bundle/Contents/MacOS/captureiq-dock"
           test -f "$binary"
           file "$binary"
-          lipo -verify_arch arm64 "$binary"
+          lipo "$binary" -verify_arch arm64
           otool -L "$binary"
           mkdir -p artifact
           ditto -c -k --keepParent "$bundle" artifact/CaptureIQ-macOS-arm64-dev.zip
