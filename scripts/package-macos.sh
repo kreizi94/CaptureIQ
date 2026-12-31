@@ -13,7 +13,7 @@ mkdir "$stage/payload"
 /usr/bin/ditto "$bundle" "$stage/payload/captureiq-dock.plugin"
 /usr/bin/codesign --verify --deep --strict "$stage/payload/captureiq-dock.plugin"
 /usr/bin/pkgbuild --root "$stage/payload" \
-    --identifier org.captureiq.shorts.pkg --version 0.6.2 \
+    --identifier org.captureiq.shorts.pkg --version 0.6.3 \
     --install-location "/Library/Application Support/obs-studio/plugins" \
     --component-plist "$root/packaging/components.plist" \
     "$stage/CaptureIQ-component.pkg"
