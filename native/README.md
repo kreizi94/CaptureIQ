@@ -1,4 +1,4 @@
-# CaptureIQ Shorts — 0.7.0-dev
+# CaptureIQ Shorts — 0.7.1-dev
 
 Experimenteller OBS-Dock-Adapter für Apple Silicon (OBS 33.1.0; Testinstallation 33.1.0-beta1), Windows x64 folgt. Der alte Bundle- und Dock-Schlüssel bleibt zur Aktualisierung erhalten.
 
@@ -23,7 +23,10 @@ GitHub Actions → **Native macOS dock (experimental)** → Run workflow (main),
 6. Zwischen zwei Szenensammlungen wechseln und jede Anordnung getrennt prüfen. Quelle umbenennen, löschen und erneut anlegen; keine falsche Identität übernehmen.
 7. Keine zusätzliche Aufnahme oder Änderungen bestehender OBS-Szenen. Erst danach die separate Medienaufnahme implementieren.
 
-SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.7.0-dev stehen aus.
+SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.7.1-dev stehen aus.
 
 ## Normaler macOS-Installer
 Der Installer nutzt ausschließlich die aktuelle Benutzer-Domain und den bisherigen CaptureIQ-Bundle-Pfad. Er enthält keine Installationsskripte, deklariert OBS als zu schließende Anwendung und ersetzt das Plugin-Bundle, nicht die OBS-Szenensammlungen. Die CI prüft die tatsächliche Installation im Home-Verzeichnis des macOS-Runners. Die PKG ist eine experimentelle, noch nicht notarisierte Testversion; macOS kann eine einmalige manuelle Sicherheitsfreigabe pro Paket anfordern. Für die spätere öffentliche Distribution sind Developer-ID- und Installer-Signierung sowie Notarisierung weiterhin offen. Die frühere manuelle Skriptlösung wird nicht mehr mitgeliefert. Builds stehen direkt in GitHub Releases zur Verfügung.
+
+## Update-Diagnose
+Im OBS-Log muss `[CaptureIQ Shorts] Version check OK` erscheinen; Netzwerkfehler werden mit HTTP-Code und Fehlertext protokolliert. Die Prüfung nutzt dieselbe systemseitige TLS-Bibliothek wie OBS. Unter Plugins → Installiert wird CaptureIQ Shorts mit der installierten Versionsnummer geführt.

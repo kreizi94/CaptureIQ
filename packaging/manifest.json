@@ -1,0 +1,17 @@
+{
+  "display_name": "CaptureIQ Shorts",
+  "id": "c0ddd222-20b2-4db1-9e5f-1e8eb5bb4f39",
+  "version": "@VERSION@",
+  "authors": [
+    "CaptureIQ"
+  ],
+  "name": "captureiq-dock",
+  "description": "Independent portrait canvas for OBS Studio.",
+  "long_description": "CaptureIQ Shorts provides an independent portrait canvas and source layout editor.",
+  "urls": {
+    "repository": "https://github.com/kreizi94/CaptureIQ",
+    "support": "https://github.com/kreizi94/CaptureIQ/issues"
+  },
+  "has_banner": false,
+  "has_icon": false
+}
