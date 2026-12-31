@@ -22,9 +22,10 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QDockWidget>
-#include <QNetworkAccessManager>
-#include <QNetworkRequest>
-#include <QNetworkReply>
+#include "update_http.hpp"
+#include <future>
+#include <chrono>
+#include <atomic>
 #include <QRegularExpression>
 #include <QMenu>
 #include <QAction>
@@ -40,7 +41,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.7.0-dev"
+#define CAPTUREIQ_VERSION "0.7.1-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -51,6 +52,7 @@ MODULE_EXPORT const char *obs_module_description(void) {
 
 namespace {
 constexpr const char* dockId = "org.obs-clip-core.sources";
+bool curlReady=false;
 std::string copy(const char* p) { return p ? p : ""; }
 
 bool collect(void* context, obs_source_t* source) {
@@ -95,10 +97,12 @@ class ShortsDock final : public QWidget {
     QLabel* status_;
     QTimer* timer_;
     QLabel* updateLink_{};
-    QNetworkAccessManager* updateNetwork_{};
     QTimer* updateTimer_{};
+    QTimer* updateResultTimer_{};
+    std::atomic_bool updateCancelled_{false};
+    bool updateStopping_{};
+    std::future<captureiq::UpdateHttpResult> updateFuture_;
     QString updateTag_;
-    bool updateInFlight_{};
     bool dockTabActive_{true};
     void syncPreview() {
         const bool active=preview_->isChecked() && dockTabActive_ && isVisible();
@@ -106,56 +110,72 @@ class ShortsDock final : public QWidget {
         else{canvas_->setPreview(false);stack_->setCurrentIndex(0);}
     }
     void checkForUpdate() {
-        if(updateInFlight_)return;
-        updateInFlight_=true;
-        QNetworkRequest request(QUrl("https://api.github.com/repos/kreizi94/CaptureIQ/releases?per_page=30"));
-        request.setRawHeader("Accept","application/vnd.github+json");
-        request.setRawHeader("User-Agent","CaptureIQ-Shorts");
-        request.setTransferTimeout(10000);
-        request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,QNetworkRequest::AlwaysNetwork);
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
-        auto* reply=updateNetwork_->get(request);
-        connect(reply,&QNetworkReply::finished,this,[this,reply]{
-            updateInFlight_=false;
-            const auto body=reply->readAll();
-            if(reply->error()==QNetworkReply::NoError && body.size()<=2*1024*1024){
-                QJsonParseError error{};
-                const auto doc=QJsonDocument::fromJson(body,&error);
-                if(error.error==QJsonParseError::NoError && doc.isArray()){
-                    static const QRegularExpression tagPattern(QStringLiteral("^macos-dev-([1-9][0-9]*)-([1-9][0-9]*)$"));
-                    int bestBuild=CAPTUREIQ_BUILD, bestAttempt=CAPTUREIQ_BUILD_ATTEMPT;
-                    QString bestTag;
-                    // GitHub's latest endpoint excludes prereleases; inspect the
-                    // release list and select the newest compatible published PKG.
-                    for(const auto& item:doc.array()){
-                        const auto release=item.toObject();
-                        if(release.value("draft").toBool())continue;
-                        const auto tag=release.value("tag_name").toString();
-                        const auto match=tagPattern.match(tag);
-                        if(!match.hasMatch())continue;
-                        bool buildOk=false,attemptOk=false;
-                        const int build=match.captured(1).toInt(&buildOk);
-                        const int attempt=match.captured(2).toInt(&attemptOk);
-                        if(!buildOk||!attemptOk||build<bestBuild||
-                           (build==bestBuild&&attempt<=bestAttempt))continue;
-                        bool hasInstaller=false;
-                        for(const auto& item:release.value("assets").toArray()){
-                            const auto asset=item.toObject();
-                            if(asset.value("name").toString()==QStringLiteral("CaptureIQ-Shorts-macOS-arm64.pkg") &&
-                               asset.value("state").toString()==QStringLiteral("uploaded") &&
-                               asset.value("size").toDouble()>0){
-                                hasInstaller=true;break;
-                            }
-                        }
-                        if(!hasInstaller)continue;
-                        bestBuild=build;bestAttempt=attempt;bestTag=tag;
-                    }
-                    updateTag_=bestTag;
-                    updateLink_->setVisible(!updateTag_.isEmpty());
+        if(updateStopping_||!curlReady||updateFuture_.valid())return;
+        updateCancelled_=false;
+        try{
+            updateFuture_=std::async(std::launch::async,[this]{return captureiq::fetchReleases(updateCancelled_);});
+            updateResultTimer_->start();
+        }catch(const std::exception& e){blog(LOG_WARNING,"[CaptureIQ Shorts] Update worker could not start: %s",e.what());updateTimer_->start(120000);}
+    }
+    void pollUpdateResult() {
+        if(updateStopping_||!updateFuture_.valid()||updateFuture_.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
+        updateResultTimer_->stop();
+        captureiq::UpdateHttpResult result;
+        try{result=updateFuture_.get();}
+        catch(const std::exception& e){result.error=e.what();}
+        if(!result.ok()){
+            blog(LOG_WARNING,"[CaptureIQ Shorts] Version check failed: HTTP %ld, %s",result.status,result.error.c_str());
+            updateTimer_->start(result.status==403||result.status==429?1800000:120000);
+            return;
+        }
+        QJsonParseError error{};
+        const auto doc=QJsonDocument::fromJson(QByteArray::fromStdString(result.body),&error);
+        if(error.error!=QJsonParseError::NoError||!doc.isArray()){
+            blog(LOG_WARNING,"[CaptureIQ Shorts] Invalid GitHub release response");
+            updateTimer_->start(120000);return;
+        }
+        static const QRegularExpression tagPattern(QStringLiteral("^macos-dev-([1-9][0-9]*)-([1-9][0-9]*)$"));
+        int bestBuild=CAPTUREIQ_BUILD, bestAttempt=CAPTUREIQ_BUILD_ATTEMPT;
+        QString bestTag;
+        // GitHub's latest endpoint excludes prereleases; inspect the
+        // release list and select the newest compatible published PKG.
+        for(const auto& item:doc.array()){
+            const auto release=item.toObject();
+            if(release.value("draft").toBool())continue;
+            const auto tag=release.value("tag_name").toString();
+            const auto match=tagPattern.match(tag);
+            if(!match.hasMatch())continue;
+            bool buildOk=false,attemptOk=false;
+            const int build=match.captured(1).toInt(&buildOk);
+            const int attempt=match.captured(2).toInt(&attemptOk);
+            if(!buildOk||!attemptOk||build<bestBuild||
+               (build==bestBuild&&attempt<=bestAttempt))continue;
+            bool hasInstaller=false;
+            for(const auto& item:release.value("assets").toArray()){
+                const auto asset=item.toObject();
+                if(asset.value("name").toString()==QStringLiteral("CaptureIQ-Shorts-macOS-arm64.pkg") &&
+                   asset.value("state").toString()==QStringLiteral("uploaded") &&
+                   asset.value("size").toDouble()>0){
+                    hasInstaller=true;break;
                 }
             }
-            reply->deleteLater();
-        });
+            if(!hasInstaller)continue;
+            bestBuild=build;bestAttempt=attempt;bestTag=tag;
+        }
+        updateTag_=bestTag;
+        updateLink_->setVisible(!updateTag_.isEmpty());
+
+        blog(LOG_INFO,"[CaptureIQ Shorts] Version check OK; installed %s Build %d.%d; %s",
+             CAPTUREIQ_VERSION,CAPTUREIQ_BUILD,CAPTUREIQ_BUILD_ATTEMPT,
+             updateTag_.isEmpty()?"no newer compatible package":updateTag_.toUtf8().constData());
+        updateTimer_->start(1800000);
+    }
+    void stopUpdateCheck(){
+        updateStopping_=true;
+        updateCancelled_=true;
+        if(updateTimer_)updateTimer_->stop();
+        if(updateResultTimer_)updateResultTimer_->stop();
+        if(updateFuture_.valid())updateFuture_.wait();
     }
     static constexpr int videoRole=Qt::UserRole+1;
     bool isVideo(int row) const {
@@ -305,7 +325,12 @@ public:
         layout->setSpacing(6);
         auto* header=new QHBoxLayout;
         auto* format=new QLabel(tr("9:16 · 1080 × 1920"),this);
-        format->setToolTip(tr("CaptureIQ Shorts %1 (Build %2.%3)").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
+        format->setToolTip(tr("CaptureIQ Shorts %1 (Build %2.%3) · Rechtsklick: Updates prüfen").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
+        format->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(format,&QLabel::customContextMenuRequested,this,[this,format](const QPoint& pos){
+            QMenu menu(this);auto* check=menu.addAction(tr("Nach Updates suchen"));
+            if(menu.exec(format->mapToGlobal(pos))==check)checkForUpdate();
+        });
         header->addWidget(format);
         header->addStretch();
         preview_=new QPushButton(tr("Vorschau starten"),this);
@@ -324,7 +349,9 @@ public:
             if(updateTag_.isEmpty())return;
             QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kreizi94/CaptureIQ/releases/download/%1/CaptureIQ-Shorts-macOS-arm64.pkg").arg(updateTag_)));
         });
-        updateNetwork_=new QNetworkAccessManager(this);
+        updateResultTimer_=new QTimer(this);
+        updateResultTimer_->setInterval(100);
+        connect(updateResultTimer_,&QTimer::timeout,this,[this]{pollUpdateResult();});
         updateTimer_=new QTimer(this);
         updateTimer_->setInterval(30*60*1000);
         connect(updateTimer_,&QTimer::timeout,this,[this]{checkForUpdate();});
@@ -530,7 +557,8 @@ public:
         }
         syncPreview();
     }
-    void shutdown(){timer_->stop();updateTimer_->stop();canvas_->shutdown();}
+    ~ShortsDock() override{stopUpdateCheck();}
+    void shutdown(){timer_->stop();stopUpdateCheck();canvas_->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();
@@ -565,10 +593,14 @@ void collectionSave(obs_data_t* data,bool saving,void*){
 }
 bool obs_module_load(void) {
     if(!obs_frontend_get_main_window()) return false;
+    curlReady=curl_global_init(CURL_GLOBAL_DEFAULT)==CURLE_OK;
+    if(!curlReady)blog(LOG_WARNING,"[CaptureIQ Shorts] Could not initialize system libcurl");
+    blog(LOG_INFO,"[CaptureIQ Shorts] Loaded %s Build %d.%d",CAPTUREIQ_VERSION,CAPTUREIQ_BUILD,CAPTUREIQ_BUILD_ATTEMPT);
     dock=new ShortsDock;
     if(!obs_frontend_add_dock_by_id(dockId,"CaptureIQ Shorts",dock.data())) {
         delete dock.data();
         dock=nullptr;
+        if(curlReady){curl_global_cleanup();curlReady=false;}
         return false;
     }
     added=true;
@@ -581,4 +613,5 @@ void obs_module_unload(void) {
     obs_frontend_remove_save_callback(collectionSave,nullptr);
     obs_frontend_remove_event_callback(frontendEvent,nullptr);
     removeDock();
+    if(curlReady){curl_global_cleanup();curlReady=false;}
 }
