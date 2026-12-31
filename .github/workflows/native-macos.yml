@@ -118,7 +118,7 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" "release/$asset" \
               --target "$GITHUB_SHA" --prerelease \
-              --title "CaptureIQ Shorts 0.6.3-dev (Build $BUILD_NUMBER)" \
+              --title "CaptureIQ Shorts 0.7.0-dev (Build $BUILD_NUMBER)" \
               --notes "Experimentelle Testversion für macOS Apple Silicon. OBS vollständig beenden, PKG doppelklicken und für den aktuellen Benutzer installieren. Noch nicht Developer-ID-signiert oder notarisiert."
           elif ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
             gh release upload "$tag" "release/$asset"
