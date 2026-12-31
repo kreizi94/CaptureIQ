@@ -24,3 +24,6 @@ Dies ist ein experimentelles Buildziel, nicht verifiziert. Die SDK-Pfade müssen
 https://docs.obsproject.com/reference-frontend-api
 https://docs.obsproject.com/reference-core
 https://docs.obsproject.com/reference-sources
+
+## 0.3-dev: CaptureIQ Studio
+Der Hauptdock enthält jetzt einen experimentellen nativen OBS-Display-Renderer für eine eigene 9:16-Anordnung; Aufnahmeauswahl über Einstellungen. Die Vorschau startet bewusst pausiert. Videoquellen/Gruppe hinzufügen, Vorschau starten, Quellen per Maus verschieben, Größe und Reihenfolge über Schaltflächen ändern. Beim Pausieren/Verbergen wird das zusätzliche Display zerstört und die Showing-Referenzen freigegeben. Keine zusätzliche Audioausgabe, kein Encoder, kein Eingriff in Szenenpositionen. Die Layoutdefinition liegt momentan in der laufenden Sitzung; dauerhafte Speicherung, Griffpunkte, Crop und exakt reproduzierbarer Export fehlen noch. Der Renderer verwendet direkte OBS-Quellenreihenfolge statt einer dauerhaft angelegten OBS-Szene. Nativer Build und Laufzeittest ausstehend; nicht während eines wichtigen Streams testen.
