@@ -1,0 +1,63 @@
+name: Native macOS dock (experimental)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dock:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: obsproject/obs-studio
+          ref: '33.1.0'
+          path: obs-upstream
+          persist-credentials: false
+      - name: Integrate CaptureIQ target into OBS sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p obs-upstream/captureiq
+          cp -R native src obs-upstream/captureiq/
+          cp native/obs-in-tree.cmake obs-upstream/captureiq/CMakeLists.txt
+          printf '\nadd_subdirectory(captureiq)\n' >> obs-upstream/CMakeLists.txt
+          git -C obs-upstream rev-parse HEAD
+          xcodebuild -version
+          cmake --version
+      - name: Configure pinned OBS SDK
+        working-directory: obs-upstream
+        run: >-
+          cmake --preset macos
+          -DCMAKE_OSX_ARCHITECTURES=arm64
+          -DENABLE_FRONTEND=OFF
+          -DENABLE_CORE_MODULES=OFF
+          -DENABLE_SCRIPTING=OFF
+          -DENABLE_BROWSER=OFF
+          -DOBS_CODESIGN_IDENTITY=-
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF
+      - name: Compile dock only
+        working-directory: obs-upstream
+        run: cmake --build build_macos --config Release --target captureiq-dock --parallel 3
+      - name: Inspect and archive test bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(find obs-upstream/build_macos -type d -name 'captureiq-dock.plugin' -print -quit)"
+          test -n "$bundle"
+          binary="$bundle/Contents/MacOS/captureiq-dock"
+          test -f "$binary"
+          file "$binary"
+          lipo -verify_arch arm64 "$binary"
+          otool -L "$binary"
+          mkdir -p artifact
+          ditto -c -k --keepParent "$bundle" artifact/CaptureIQ-macOS-arm64-dev.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CaptureIQ-macOS-arm64-dev
+          path: artifact/CaptureIQ-macOS-arm64-dev.zip
+          retention-days: 7
+          if-no-files-found: error
