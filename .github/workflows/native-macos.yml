@@ -49,6 +49,11 @@ jobs:
       - name: Compile dock only
         working-directory: obs-upstream
         run: cmake --build build_macos --config Release --target captureiq-dock --parallel 3
+      - name: Check and compile graphical developer updater
+        run: |
+          bash -n scripts/install-dev.sh
+          python3 scripts/generate-updater.py --check
+          osacompile -o "$RUNNER_TEMP/CaptureIQ-Update.scpt" scripts/CaptureIQ-Update.applescript
       - name: Inspect and archive test bundle
         shell: bash
         run: |
@@ -60,11 +65,23 @@ jobs:
           file "$binary"
           lipo "$binary" -verify_arch arm64
           otool -L "$binary"
+          mkdir -p "$bundle/Contents/Resources"
+          cp scripts/CaptureIQ-Update.applescript "$bundle/Contents/Resources/"
+          codesign --force --sign - --timestamp=none "$bundle"
+          codesign --verify --deep --strict "$bundle"
           mkdir -p artifact
           ditto -c -k --keepParent "$bundle" artifact/CaptureIQ-macOS-arm64-dev.zip
+          printf '### SHA-256 der inneren Plugin-ZIP\n\n' >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 artifact/CaptureIQ-macOS-arm64-dev.zip >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
           name: CaptureIQ-macOS-arm64-dev
           path: artifact/CaptureIQ-macOS-arm64-dev.zip
           retention-days: 7
           if-no-files-found: error
+      - name: Display outer artifact checksum
+        env:
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          printf '\n### SHA-256 des äußeren Actions-Archivs\n\n`%s`\n' "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"

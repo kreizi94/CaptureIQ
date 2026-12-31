@@ -19,6 +19,14 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonDocument>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QMenu>
+#include <QAction>
+#include <QMessageBox>
+#include <QProcess>
+#include <QFileInfo>
+#include <QDir>
 #include "../src/source_selection.hpp"
 
 OBS_DECLARE_MODULE()
@@ -131,6 +139,34 @@ public:
         preview_=new QPushButton(tr("Vorschau starten"),this);
         preview_->setCheckable(true);
         header->addWidget(preview_);
+        auto* updates=new QPushButton(tr("Updates"),this);
+        auto* updateMenu=new QMenu(updates);
+        auto* version=updateMenu->addAction(tr("Installiert: 0.6-dev"));
+        version->setEnabled(false);
+        auto* builds=updateMenu->addAction(tr("GitHub-Builds öffnen"));
+        connect(builds,&QAction::triggered,this,[]{
+            QDesktopServices::openUrl(QUrl("https://github.com/kreizi94/CaptureIQ/actions"));
+        });
+#if defined(__APPLE__)
+        auto* install=updateMenu->addAction(tr("Update-ZIP installieren …"));
+        connect(install,&QAction::triggered,this,[this]{
+            if(obs_frontend_recording_active()||obs_frontend_streaming_active()||obs_frontend_replay_buffer_active()){
+                QMessageBox::information(this,tr("CaptureIQ Update"),tr("Bitte beende Aufnahme, Stream und Replay-Puffer vor dem Update."));
+                return;
+            }
+            const auto helper=QDir::homePath()+"/Library/Application Support/obs-studio/plugins/captureiq-dock.plugin/Contents/Resources/CaptureIQ-Update.applescript";
+            if(!QFileInfo::exists(helper)){
+                QMessageBox::warning(this,tr("CaptureIQ Update"),tr("Der Update-Helfer fehlt im aktuellen Plugin-Paket. Bitte verwende den separaten Entwickler-Installer."));
+                return;
+            }
+            if(!QProcess::startDetached("/usr/bin/osascript",QStringList{helper})){
+                QMessageBox::warning(this,tr("CaptureIQ Update"),tr("Der Update-Helfer konnte nicht gestartet werden."));
+            }
+        });
+#endif
+        updates->setMenu(updateMenu);
+        header->addWidget(updates);
+
         layout->addLayout(header);
         auto* portrait=new PortraitHost(this);
         stack_=portrait->stack();

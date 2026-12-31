@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.5-dev
+# CaptureIQ — Entwicklungsstand 0.6-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -17,3 +17,5 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 Der Metadatenkern prüft Pufferabdeckung ohne echte Medien, die Quellenauswahl nutzt stabile UUIDs, die Geometrietests prüfen Position, Zuschnitt und Skalierung. Der nächste Meilenstein nach der visuellen Abnahme ist die separate Medienaufnahme mit gemeinsamen Zeitstempeln. Noch kein Code aus Nightcut oder Source Record integriert.
+
+Grafischer macOS-Entwickler-Updater: siehe native/README.md. Automatischer Abruf und notarisiertes Release sind noch offen.
