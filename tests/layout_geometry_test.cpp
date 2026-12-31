@@ -63,5 +63,20 @@ int main() {
     assert(std::abs(fill.h-1)<1e-8&&fill.w>1);
     auto centered=visible_rect(center_transform(c));
     assert(std::abs(centered.x+centered.w/2-.5)<1e-8);
+    Transform near{{.005,.305,.4,.4},{}};
+    const auto snapped=snap_move(near,0,0,.01,.01);
+    assert(snapped.x==0&&snapped.y==1);
+    assert(std::abs(snapped.transform.rect.x)<1e-8);
+    assert(std::abs(snapped.transform.rect.y-.3)<1e-8);
+    const auto disabled=snap_move(near,0,0,0,0);
+    assert(disabled.x==-1&&disabled.y==-1&&disabled.transform.rect.x==near.rect.x);
+    const auto noSnap=snap_move(near,.1,.1,.01,.01);
+    assert(noSnap.x==-1&&noSnap.y==-1);
+    const auto aligned=align_transform(c,2,2);
+    const auto av=visible_rect(aligned);
+    assert(std::abs(av.x+av.w-1)<1e-8&&std::abs(av.y+av.h-1)<1e-8);
+    assert(aligned.crop.left==c.crop.left&&aligned.rect.w==c.rect.w);
+    auto hAligned=align_transform(c,1,-1);
+    assert(std::abs(visible_rect(hAligned).x+cv.w/2-.5)<1e-8&&hAligned.rect.y==c.rect.y);
     std::cout<<"Layout geometry tests passed\n";
 }
