@@ -2,6 +2,7 @@
 #include <obs.h>
 #include <graphics/graphics.h>
 #include <QWidget>
+#include <QSizePolicy>
 #include <QWindow>
 #include <QScreen>
 #include <QMouseEvent>
@@ -120,34 +121,74 @@ protected:
             if(s->surfaceEventType()==QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)destroyDisplay();
             else QTimer::singleShot(0,this,[this]{createDisplay();});
         }
+        // Native preview windows may receive mouse events before QWidget does.
+        if(o==windowHandle()){
+            switch(e->type()){
+                case QEvent::MouseButtonPress:
+                    if(beginDrag(static_cast<QMouseEvent*>(e)))return true;
+                    break;
+                case QEvent::MouseMove:
+                    if(continueDrag(static_cast<QMouseEvent*>(e)))return true;
+                    break;
+                case QEvent::MouseButtonRelease:
+                    if(endDrag(static_cast<QMouseEvent*>(e)))return true;
+                    break;
+                default:break;
+            }
+        }
         return QWidget::eventFilter(o,e);
     }
-    void mousePressEvent(QMouseEvent* e) override{
-        if(e->button()!=Qt::LeftButton||!display_)return;
-        auto v=clipcore::viewport(width(),height());
-        if(v.w<=0||v.h<=0)return;
+    bool beginDrag(QMouseEvent* e){
+        if(e->button()!=Qt::LeftButton||!display_)return false;
+        const auto v=clipcore::viewport(width(),height());
+        if(v.w<=0||v.h<=0)return false;
         const double x=(e->position().x()-v.x)/v.w,y=(e->position().y()-v.y)/v.h;
         int hit=-1;
-        {std::lock_guard<std::mutex> lock(mutex_);for(int i=static_cast<int>(layers_.size())-1;i>=0;--i)
-            if(layers_[static_cast<size_t>(i)].rect.contains(x,y)){hit=i;break;}}
-        selected_=hit;last_=e->position();
-        if(selectionChanged_)selectionChanged_(hit);
-        dragging_=hit>=0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            // The chosen list layer takes precedence even if an overlay covers it.
+            if(selected_>=0&&static_cast<size_t>(selected_)<layers_.size())hit=selected_;
+            else for(int i=static_cast<int>(layers_.size())-1;i>=0;--i)
+                if(layers_[static_cast<size_t>(i)].rect.contains(x,y)){hit=i;break;}
+        }
+        if(hit<0)return false;
+        if(hit!=selected_){
+            selected_=hit;
+            if(selectionChanged_)selectionChanged_(hit);
+        }
+        last_=e->position();
+        dragging_=true;
+        e->accept();
+        return true;
     }
-    void mouseMoveEvent(QMouseEvent* e) override{
-        if(!dragging_||selected_<0||!(e->buttons()&Qt::LeftButton))return;
-        auto v=clipcore::viewport(width(),height());if(v.w<=0||v.h<=0)return;
+    bool continueDrag(QMouseEvent* e){
+        if(!dragging_||selected_<0)return false;
+        if(!(e->buttons()&Qt::LeftButton)){dragging_=false;return false;}
+        const auto v=clipcore::viewport(width(),height());
+        if(v.w<=0||v.h<=0)return false;
         QPointF delta=e->position()-last_;last_=e->position();
         std::lock_guard<std::mutex> lock(mutex_);
-        if(static_cast<size_t>(selected_)<layers_.size()) {
+        if(static_cast<size_t>(selected_)<layers_.size()){
             auto& r=layers_[static_cast<size_t>(selected_)].rect;
             r=clipcore::move_layer(r,delta.x()/v.w,delta.y()/v.h);
         }
+        e->accept();
+        return true;
     }
-    void mouseReleaseEvent(QMouseEvent*) override{dragging_=false;}
+    bool endDrag(QMouseEvent* e){
+        if(e->button()!=Qt::LeftButton||!dragging_)return false;
+        dragging_=false;
+        e->accept();
+        return true;
+    }
+    void mousePressEvent(QMouseEvent* e) override{if(!beginDrag(e))QWidget::mousePressEvent(e);}
+    void mouseMoveEvent(QMouseEvent* e) override{if(!continueDrag(e))QWidget::mouseMoveEvent(e);}
+    void mouseReleaseEvent(QMouseEvent* e) override{if(!endDrag(e))QWidget::mouseReleaseEvent(e);}
 public:
     explicit VideoCanvas(QWidget* parent=nullptr):QWidget(parent){
-        setMinimumSize(160,230);
+        setMinimumSize(1,1);
+        setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
+        setMouseTracking(true);
         setAttribute(Qt::WA_NativeWindow);setAttribute(Qt::WA_DontCreateNativeAncestors);
         setAttribute(Qt::WA_PaintOnScreen);setAttribute(Qt::WA_NoSystemBackground);
         setAttribute(Qt::WA_OpaquePaintEvent);
@@ -177,7 +218,7 @@ public:
         uint32_t w=obs_source_get_width(s.get()),h=obs_source_get_height(s.get());
         {std::lock_guard<std::mutex> lock(mutex_);
          if(std::any_of(layers_.begin(),layers_.end(),[&](const Layer& l){return l.uuid==uuid;}))return false;
-         auto r=clipcore::initial_layer(h?double(w)/h:16.0/9.0);
+         auto r=clipcore::initial_layer(h?double(w)/h:16.0/9.0,layers_.size());
          layers_.push_back({s,uuid,r});}
         if(showing_)obs_source_inc_showing(s.get());
         return true;

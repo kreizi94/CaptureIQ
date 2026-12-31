@@ -1,5 +1,5 @@
 #pragma once
-#include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -11,10 +11,9 @@ struct Input {
         return uuid==o.uuid && name==o.name && kind==o.kind && audio==o.audio && video==o.video;
     }
 };
-struct Choice { bool record{}, analyze{}, replay{}; };
 class SourceSelection {
     std::vector<Input> inputs_;
-    std::map<std::string, Choice> choices_;
+    std::set<std::string> selected_;
 public:
     bool update(std::vector<Input> inputs) {
         inputs.erase(std::remove_if(inputs.begin(),inputs.end(),[](const Input& i){
@@ -32,22 +31,20 @@ public:
         if (inputs==inputs_) return false;
         // Never transfer a selection to a different source with the same name.
         // Deleted sources are deselected rather than silently re-enabled.
-        for(auto it=choices_.begin();it!=choices_.end();) {
-            if(std::none_of(inputs.begin(),inputs.end(),[&](const Input& i){return i.uuid==it->first;}))
-                it=choices_.erase(it);
+        for(auto it=selected_.begin();it!=selected_.end();) {
+            if(std::none_of(inputs.begin(),inputs.end(),[&](const Input& i){return i.uuid==*it;}))
+                it=selected_.erase(it);
             else ++it;
         }
         inputs_=std::move(inputs);
         return true;
     }
     const std::vector<Input>& inputs() const { return inputs_; }
-    Choice choice(const std::string& id) const {
-        auto it=choices_.find(id);
-        return it==choices_.end()?Choice{}:it->second;
-    }
-    bool set(const std::string& id, Choice c) {
-        if(std::none_of(inputs_.begin(),inputs_.end(),[&](const Input& i){return i.uuid==id;})) return false;
-        choices_[id]=c;
+    bool selected(const std::string& id) const { return selected_.count(id)!=0; }
+    bool set(const std::string& id, bool enabled) {
+        if(!enabled){selected_.erase(id);return true;}
+        if(std::none_of(inputs_.begin(),inputs_.end(),[&](const Input& i){return i.uuid==id;}))return false;
+        selected_.insert(id);
         return true;
     }
 };
