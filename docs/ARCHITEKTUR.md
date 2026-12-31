@@ -1,0 +1,48 @@
+# Technisches Fundament — Shortform zuerst
+
+## Produktumfang
+macOS (zunächst Apple Silicon) und Windows (zunächst x64); kostenloser lokaler Workflow ohne verpflichtende Cloud-API. V1: Clips/Shorts 9:16. 16:9-Longform folgt später. COD Multiplayer zuerst, dann Warzone, DMZ und Battlefield 6; Universalmodus als späterer Fallback. Kein Ausbau anderer Spielprofile.
+
+## Module und Verantwortlichkeiten
+
+| Modul | Verantwortlichkeit | Umsetzung |
+|---|---|---|
+| OBS Host | Docks, Quellenliste, Session-Ereignisse, Ausgabezustand | natives C/C++ und Qt, OBS SDK |
+| Recording Engine | Separate Medien, Zeitstempel, Quellidentität, Replay und Wiederherstellung | C++-Core, zunächst Source-Record-Adapter für Testzwecke |
+| Live Worker | Audio-Features, VAD, OCR, Ereigniskandidaten, optionale leichte KI | separater lokaler Prozess |
+| Event Store | Marker, Evidenz, Konfidenz, Quellen, Sitzungszeit, Status | SQLite, ein schreibender Dienst |
+| Shortform Engine | unabhängige Kandidaten, Kontextgrenzen, Deduplizierung, Untertitel | separater Worker, Nightcut-Logik nach Prüfung |
+| Layout | Ebenen, Position/Größe, Zuschnitt, Transformationen, Overlay, Vorlagen | Qt-Dock + versionierte Layoutdaten |
+| Production | Clip-Jobs, Priorisierung, Rendering | lokaler Worker + FFmpeg nach Lizenzprüfung |
+| Export | MP4 und editierbare Timeline, Medien/Clip-/Spurnamen | getrennte Adapter für Resolve und Premiere |
+| Resource Guard | OBS-Auslastung, Encoder-/Render-Lag, Speicher- und Datenträgergrenzen | Host beobachtet, Worker drosselt oder pausiert |
+
+OBS-Callbacks nie für langsame Inferenz, Dateiarbeit oder blockierende IPC nutzen. Bei ausgelasteter Vorschau oder Analyse Samples verwerfen; Aufnahmedaten nicht bewusst verwerfen. Ein Worker-Absturz darf nicht den OBS-Prozess beenden. Steuerung über lokale, zugriffsbeschränkte IPC; versionierte Nachrichten, Verbindungsabbruch und Neustart abfangen. Keine Netzwerkfreigabe als Standard.
+
+## Quellen
+Eine Auswahl je Quelle für Aufnahme, Analyse und Puffer. Gemeinsame OBS-Quellen-ID (Adapter muss stabile ID bereitstellen), unveränderliche interne ID und Originalname je Session. Namensänderungen während der Session als Anzeige-Metadaten dokumentieren; keine Identität aus Namen ableiten. Audio-Spurname und Quellenname getrennt speichern. Keine zweite Qualitätseinstellungsseite: OBS-Einstellungen übernehmen, technisch nicht kompatible Ableitungen transparent anzeigen, zusätzliche Encoderkosten messen. Separate Audioaufzeichnung muss Quelle, Kanalformat und Routing respektieren; keine doppelten Mischspuren als Standard.
+
+## Zeitbasis und Puffer
+Sitzungszeit in Nanosekunden, gemeinsamer monotoner Ursprung, Abbildung von Video-PTS und Audio-Sample-Zeit auf dieselbe Zeitachse. Neustart, Pause, Diskontinuität und Drift explizit dokumentieren. Puffer nach Zeit und Speicher begrenzen; geplante Clips fixieren Segmente vor Löschung. Dateireferenzen und tatsächliche dekodierbare Bereiche berücksichtigen (Keyframes, Audio-Vorlauf, Containerabschluss). Bei fehlender Quelle oder Lücke keinen vermeintlich vollständigen Clip exportieren. Der erste Core prüft nur Metadatenabdeckung; der Medienadapter, Dateisicherung und Driftkorrektur fehlen noch.
+
+Erste Integration: vorhandenen Source-Record-Replay speichern und nach gemeinsamen Zeitgrenzen schneiden; danach ein eigener Ringbuffer, sofern Messwerte den Aufwand rechtfertigen. Keine Zusage, dass externe Einzelpuffer synchron sind.
+
+## Live- und Postverarbeitung
+Live zunächst billige Audio-Features, einfache OCR und Marker aus Benutzerhotkeys. KI bei ausreichend Ressourcen, sonst später. Tiefe Bildanalyse und Transkription in separaten Prozessen nach Aufnahmestopp oder bei freier Kapazität. Keine feste Anzahl von Shorts; Qualitätsschwellen, Überlappungsprüfung und Nutzerreview. Das Betriebssystem meldet tatsächliche Hardware und Fähigkeiten; Modellwahl ist ein austauschbarer Backend-Adapter. Inferenz/Rendering standardmäßig hinter Aufnahme; optional während Aufnahme nur bei stabilen Messwerten. Ein nicht stoppbarer Job wird nicht ohne Prüfung gestartet.
+
+## Layout und Export
+Nur Vorschau deaktivieren, niemals die Quelle selbst. Layout als versionierte Parameter auf unabhängiger Ausgabeleinwand; gerendert erst bei Bedarf. Separate Originalmedien erhalten. Gemeinsames Timeline-Modell beschreibt Medien-ID, Originalname, In/Out, Zeitbasis, Spuren, Layout, Marker & Untertitel. Editierbarer Export verweist möglichst direkt auf Originaldateien. Spurnamen ggf. über programmspezifischen Importadapter setzen; XML allein garantiert keine Übernahme aller Effekte/Spurnamen. Falls Medien aus Replay flüchtig wären, sie vor Export dauerhaft sichern. MP4 enthält die fertige Komposition. Originaldateien nie überschreiben.
+
+## Installation und Lizenz
+Native Paketierungen für Apple Silicon und Windows x64, passende OBS-Version und Architektur prüfen. Signierung/notarization und Windows-Signierung sind separate Release-Aufgaben. Lokale Worker und benötigte Bibliotheken paketieren oder über einen integrierten, optionalen Modelldownload beziehen (Größe, Lizenz, Prüfsummen, Offline-Status anzeigen). Keine obligatorische manuelle Terminalinstallation als Produktziel. System-Hardwarebeschleunigung über kompatible Backends, CPU-Fallback; keine pauschale Performancegarantie.
+Nightcut ist MIT, Source Record GPL-2.0 laut bisheriger Quellcodeanalyse; für eine spätere Integration Lizenzen und Notices versionsgenau prüfen, einschließlich OBS, Qt, FFmpeg und Modellgewichten. Die genaue Distributionslizenz vor Übernahme entscheiden. Der Starter enthält ausschließlich neu geschriebenen Beispielcode.
+
+## Entwicklungs- und Abnahmereihenfolge
+1. Standalone-Metadatenkern (erste Tests vorhanden).
+2. Nativer OBS-Adapter, Aufnahme von zwei Video- und separaten Audioquellen, Quellnamen, Start/Stop, Wiederherstellung.
+3. Replay: lückenlose gemeinsame Medienbereiche, echte A/V-Synchronisation, Festplattenlimits, wiederholte Saves.
+4. Live-Kandidaten + Ressourcenwächter; COD MP anhand annotierter Testclips.
+5. Layout-Dock und editierbare Exporte, dann Shortform-Feinschnitt und Untertitel.
+6. Windows-Port, Installationspakete, Cross-Platform-Testmatrix und weitere vier vereinbarte Spielprofile insgesamt.
+
+Vorgeschlagene Zielwerte (nicht erreicht): Synchronabweichung <= 1 Bild bei 60 FPS im Testmaterial, keine zusätzliche nachhaltige OBS-Encoding-/Rendering-Verzögerung gegenüber Baseline, keine falsch deklarierte Pufferabdeckung. Erkennungsqualität an manuell markierten Ereignissen mit Precision und Recall bewerten; Zielwerte nach Baseline festlegen. Codec, 30-min-Puffer, mehrfacher Replay-Save, Start/Stop/Pause, Szenenwechsel, Quellenumbenennung, fehlender Datenträger, Worker-Absturz und 2h-Stabilitätslauf in Testmatrix aufnehmen.

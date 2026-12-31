@@ -1,0 +1,12 @@
+/build*/
+/out/
+/release/
+*.o
+*.obj
+*.dll
+*.dylib
+*.so
+*.plugin/
+*.dSYM/
+.DS_Store
+/Testing/
