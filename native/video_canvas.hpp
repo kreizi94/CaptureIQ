@@ -4,15 +4,16 @@
 #include <graphics/vec4.h>
 #include <QWidget>
 #include <QSizePolicy>
-#include <QWindow>
-#include <QScreen>
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QShowEvent>
 #include <QHideEvent>
 #include <QResizeEvent>
-#include <QPlatformSurfaceEvent>
 #include <QTimer>
+#include <QImage>
+#include <QPainter>
+#include <chrono>
+#include <utility>
 #include <QString>
 #include <functional>
 #include <memory>
@@ -28,7 +29,18 @@ class VideoCanvas final : public QWidget {
     struct Layer { Source source; QString uuid; clipcore::Transform transform; bool visible{true}; bool locked{}; };
     mutable std::mutex mutex_;
     std::vector<Layer> layers_;
-    obs_display_t* display_{};
+    // Never attach a native swapchain to the dock: Qt composites a bounded
+    // preview image like any other widget, including while docking/tabbing.
+    clipcore::CanvasSize canvasSize_{};
+    bool rendering_{};
+    gs_texrender_t* target_{};
+    gs_stagesurf_t* staging_{};
+    bool staged_{};
+    std::chrono::steady_clock::time_point lastFrame_{};
+    mutable std::mutex frameMutex_;
+    QImage latestFrame_;
+    QTimer repaintTimer_;
+    static constexpr uint32_t previewW=540,previewH=960;
     bool enabled_{};
     bool showing_{};
     int selected_{-1};
@@ -46,7 +58,6 @@ class VideoCanvas final : public QWidget {
     std::function<void(int,QPoint)> contextRequested_;
     static constexpr double marginX=.018,marginY=.010125;
     static constexpr double ratio=9.0/16.0;
-    static constexpr float canvasW=1080,canvasH=1920;
     static Source acquire(const QString& uuid) {
         auto* source=obs_get_source_by_uuid(uuid.toUtf8().constData());
         return source?Source(source,obs_source_release):Source{};
@@ -61,45 +72,81 @@ class VideoCanvas final : public QWidget {
             else obs_source_dec_showing(s.get());
         }
     }
-    void createDisplay() {
-        if(!enabled_||display_||!isVisible()||!windowHandle()||!windowHandle()->isExposed())return;
-        if(width()<2||height()<2)return;
-        gs_init_data info{};
-#if defined(__APPLE__)
-        info.window.view=reinterpret_cast<id>(windowHandle()->winId());
-#elif defined(_WIN32)
-        info.window.hwnd=reinterpret_cast<void*>(windowHandle()->winId());
-#else
-        return;
-#endif
-        info.cx=static_cast<uint32_t>(std::lround(width()*devicePixelRatioF()));
-        info.cy=static_cast<uint32_t>(std::lround(height()*devicePixelRatioF()));
-        info.format=GS_BGRA;info.zsformat=GS_ZS_NONE;
-        display_=obs_display_create(&info,0xFF17191D);
-        if(!display_)return;
+    void startRendering(){
+        if(!enabled_||rendering_||!isVisible())return;
         setShowing(true);
-        obs_display_add_draw_callback(display_,&VideoCanvas::draw,this);
+        rendering_=true;
+        lastFrame_={};
+        obs_add_main_rendered_callback(&VideoCanvas::renderPreview,this);
+        repaintTimer_.start();
+        update();
     }
-    void destroyDisplay() {
-        if(display_) {
-            obs_display_remove_draw_callback(display_,&VideoCanvas::draw,this);
-            obs_display_destroy(display_);
-            display_=nullptr;
+    void stopRendering(){
+        repaintTimer_.stop();
+        if(rendering_){
+            // OBS waits for an in-flight callback before returning from removal.
+            obs_remove_main_rendered_callback(&VideoCanvas::renderPreview,this);
+            rendering_=false;
         }
+        if(target_||staging_){
+            obs_enter_graphics();
+            if(staging_)gs_stagesurface_destroy(staging_);
+            if(target_)gs_texrender_destroy(target_);
+            obs_leave_graphics();
+            staging_=nullptr;target_=nullptr;
+        }
+        staged_=false;
+        {std::lock_guard<std::mutex> lock(frameMutex_);latestFrame_=QImage();}
         setShowing(false);
         dragging_=false;cropDragging_=false;clearGuides();
+        update();
     }
-    static void box(gs_effect_t* effect,float x,float y,float w,float h){
-        gs_matrix_push();
-        gs_matrix_translate3f(x,y,0);
-        gs_matrix_scale3f(w,h,1);
-        while(gs_effect_loop(effect,"Solid"))gs_draw_sprite(nullptr,0,1,1);
-        gs_matrix_pop();
-    }
-    static void draw(void* param,uint32_t cx,uint32_t cy) {
+    static void renderPreview(void* param){
         auto* self=static_cast<VideoCanvas*>(param);
-        std::vector<Layer> layers;int selected;bool cropMode;
-        {std::lock_guard<std::mutex> lock(self->mutex_);layers=self->layers_;selected=self->selected_;cropMode=self->cropDragging_.load();}
+        const auto now=std::chrono::steady_clock::now();
+        if(now-self->lastFrame_<std::chrono::milliseconds(40))return;
+        self->lastFrame_=now;
+        if(!self->target_)self->target_=gs_texrender_create(GS_BGRA,GS_ZS_NONE);
+        if(!self->staging_)self->staging_=gs_stagesurface_create(previewW,previewH,GS_BGRA);
+        if(!self->target_||!self->staging_)return;
+        // Read the previous completed preview, not the texture just submitted.
+        if(self->staged_){
+            uint8_t* pixels=nullptr;uint32_t stride=0;
+            if(gs_stagesurface_map(self->staging_,&pixels,&stride)){
+                if(pixels&&stride>=previewW*4){
+                    const QImage view(pixels,int(previewW),int(previewH),int(stride),QImage::Format_RGB32);
+                    auto image=view.copy();
+                    std::lock_guard<std::mutex> lock(self->frameMutex_);
+                    self->latestFrame_=std::move(image);
+                }
+                gs_stagesurface_unmap(self->staging_);
+            }else return; // Do not overwrite a staging surface that is not ready.
+            self->staged_=false;
+        }
+        gs_texrender_reset(self->target_);
+        if(!gs_texrender_begin(self->target_,previewW,previewH))return;
+        const bool oldSrgb=gs_framebuffer_srgb_enabled();
+        const bool oldLinear=gs_set_linear_srgb(false);
+        gs_enable_framebuffer_srgb(false);
+        gs_blend_state_push();
+        gs_reset_blend_state();
+        struct vec4 clear;
+        vec4_set(&clear,0,0,0,1);
+        gs_clear(GS_CLEAR_COLOR,&clear,1.0f,0);
+        draw(self,previewW,previewH);
+        gs_blend_state_pop();
+        gs_enable_framebuffer_srgb(oldSrgb);
+        gs_set_linear_srgb(oldLinear);
+        gs_texrender_end(self->target_);
+        if(auto* texture=gs_texrender_get_texture(self->target_)){
+            gs_stage_texture(self->staging_,texture);
+            self->staged_=true;
+        }
+    }
+    static void draw(VideoCanvas* self,uint32_t cx,uint32_t cy){
+        std::vector<Layer> layers;clipcore::CanvasSize size;
+        {std::lock_guard<std::mutex> lock(self->mutex_);layers=self->layers_;size=self->canvasSize_;}
+        const float canvasW=float(size.width),canvasH=float(size.height);
         auto view=clipcore::viewport(cx,cy,ratio);
         if(view.w<1||view.h<1)return;
         gs_viewport_push();gs_projection_push();gs_matrix_push();
@@ -134,81 +181,59 @@ class VideoCanvas final : public QWidget {
             obs_source_video_render(l.source.get());
             gs_matrix_pop();
         }
-        // Preview-only selection frame, in device pixels. No OBS scene changes.
-        if(selected>=0&&size_t(selected)<layers.size()&&layers[size_t(selected)].visible){
-            auto r=clipcore::visible_rect(layers[size_t(selected)].transform);
-            gs_set_viewport(int(view.x),int(view.y),int(view.w),int(view.h));
-            gs_ortho(0,float(view.w),0,float(view.h),-100,100);
-            gs_matrix_identity();
-            auto* effect=obs_get_base_effect(OBS_EFFECT_SOLID);
-            if(effect){
-                struct vec4 color;
-                if(layers[size_t(selected)].locked)vec4_set(&color,0.65f,0.65f,0.65f,1.0f);
-                else if(cropMode)vec4_set(&color,0.2f,0.95f,0.6f,1.0f);
-                else vec4_set(&color,0.25f,0.65f,1.0f,1.0f);
-                gs_effect_set_vec4(gs_effect_get_param_by_name(effect,"color"),&color);
-                const auto clipped=clipcore::intersection(r,{0,0,1,1});
-                float x=float(clipped.x*view.w),y=float(clipped.y*view.h),w=float(clipped.w*view.w),h=float(clipped.h*view.h);
-                float d=std::max(2.0f,float(view.w/200)),g=std::max(8.0f,float(view.w/45));
-                if(w>0&&h>0){
-                    box(effect,x,y,w,std::min(d,h));box(effect,x,y+std::max(0.f,h-d),w,std::min(d,h));
-                    box(effect,x,y,std::min(d,w),h);box(effect,x+std::max(0.f,w-d),y,std::min(d,w),h);
-                    if(!layers[size_t(selected)].locked)for(auto edges:clipcore::grips){
-                        auto p=clipcore::handle(r,edges,marginX,marginY);
-                        box(effect,float(p.x*view.w-g/2),float(p.y*view.h-g/2),g,g);
-                    }
-                }
-                const int sx=self->snapX_.load(),sy=self->snapY_.load();
-                if((sx>=0||sy>=0)&&view.w>=2&&view.h>=2){
-                    vec4_set(&color,0.98f,0.75f,0.25f,0.9f);
-                    gs_effect_set_vec4(gs_effect_get_param_by_name(effect,"color"),&color);
-                    const float line=std::max(1.0f,d/2);
-                    if(sx>=0)box(effect,std::clamp(float(view.w*sx/2)-line/2,0.f,float(view.w)-line),0,line,float(view.h));
-                    if(sy>=0)box(effect,0,std::clamp(float(view.h*sy/2)-line/2,0.f,float(view.h)-line),float(view.w),line);
-                }
-            }
-        }
         gs_matrix_pop();gs_projection_pop();gs_viewport_pop();
     }
 protected:
-    QPaintEngine* paintEngine() const override{return nullptr;}
-    void paintEvent(QPaintEvent*) override{createDisplay();}
-    void showEvent(QShowEvent* e) override{
-        QWidget::showEvent(e);
-        QTimer::singleShot(0,this,[this]{createDisplay();});
-    }
-    void hideEvent(QHideEvent* e) override{destroyDisplay();QWidget::hideEvent(e);}
-    void resizeEvent(QResizeEvent* e) override{
-        QWidget::resizeEvent(e);createDisplay();
-        if(display_&&width()>1&&height()>1)
-            obs_display_resize(display_,static_cast<uint32_t>(std::lround(width()*devicePixelRatioF())),
-                static_cast<uint32_t>(std::lround(height()*devicePixelRatioF())));
-    }
-    bool eventFilter(QObject* o,QEvent* e) override{
-        if(e->type()==QEvent::PlatformSurface) {
-            auto* s=static_cast<QPlatformSurfaceEvent*>(e);
-            if(s->surfaceEventType()==QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)destroyDisplay();
-            else QTimer::singleShot(0,this,[this]{createDisplay();});
+    void paintEvent(QPaintEvent*) override{
+        QPainter painter(this);
+        painter.fillRect(rect(),QColor(23,25,29));
+        const auto v=clipcore::viewport(width(),height(),ratio);
+        if(v.w<1||v.h<1)return;
+        const QRectF viewport(v.x,v.y,v.w,v.h);
+        painter.fillRect(viewport,Qt::black);
+        QImage image;
+        {std::lock_guard<std::mutex> lock(frameMutex_);image=latestFrame_;}
+        if(!image.isNull()){
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(viewport,image);
         }
-        // Native preview windows may receive mouse events before QWidget does.
-        if(o==windowHandle()){
-            switch(e->type()){
-                case QEvent::MouseButtonPress:
-                    if(beginDrag(static_cast<QMouseEvent*>(e)))return true;
-                    break;
-                case QEvent::MouseMove:
-                    if(continueDrag(static_cast<QMouseEvent*>(e)))return true;
-                    break;
-                case QEvent::MouseButtonRelease:
-                    if(endDrag(static_cast<QMouseEvent*>(e)))return true;
-                    break;
-                default:break;
+        painter.setClipRect(viewport);
+        clipcore::Rect r;bool locked=false,selected=false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(selected_>=0&&size_t(selected_)<layers_.size()){
+                const auto& l=layers_[size_t(selected_)];
+                if(l.visible){r=clipcore::visible_rect(l.transform);locked=l.locked;selected=true;}
             }
         }
-        return QWidget::eventFilter(o,e);
+        if(!selected)return;
+        const auto clipped=clipcore::intersection(r,{0,0,1,1});
+        auto color=locked?QColor(166,166,166):cropDragging_?QColor(51,242,153):QColor(64,166,255);
+        painter.setPen(QPen(color,2));
+        if(clipped.w>0&&clipped.h>0){
+            painter.drawRect(QRectF(v.x+clipped.x*v.w,v.y+clipped.y*v.h,clipped.w*v.w,clipped.h*v.h));
+            if(!locked){
+                painter.setPen(Qt::NoPen);painter.setBrush(color);
+                for(auto edges:clipcore::grips){
+                    const auto h=clipcore::handle(r,edges,marginX,marginY);
+                    painter.drawRect(QRectF(v.x+h.x*v.w-4,v.y+h.y*v.h-4,8,8));
+                }
+            }
+        }
+        const int sx=snapX_.load(),sy=snapY_.load();
+        painter.setPen(QPen(QColor(250,191,64),1));
+        if(sx>=0){double x=v.x+v.w*sx/2;painter.drawLine(QPointF(x,v.y),QPointF(x,v.y+v.h));}
+        if(sy>=0){double y=v.y+v.h*sy/2;painter.drawLine(QPointF(v.x,y),QPointF(v.x+v.w,y));}
+    }
+    void showEvent(QShowEvent* e) override{
+        QWidget::showEvent(e);
+        startRendering();
+    }
+    void hideEvent(QHideEvent* e) override{
+        stopRendering();QWidget::hideEvent(e);
     }
     bool beginDrag(QMouseEvent* e){
-        if(!display_||(e->button()!=Qt::LeftButton&&e->button()!=Qt::RightButton))return false;
+        if(!rendering_||(e->button()!=Qt::LeftButton&&e->button()!=Qt::RightButton))return false;
         const auto v=clipcore::viewport(width(),height());
         if(v.w<=0||v.h<=0)return false;
         double x=(e->position().x()-v.x)/v.w,y=(e->position().y()-v.y)/v.h;
@@ -231,6 +256,7 @@ protected:
             if(hit>=0){dragOriginal_=layers_[size_t(hit)].transform;locked=layers_[size_t(hit)].locked;}
         }
         if(hit!=previous&&selectionChanged_)selectionChanged_(hit);
+        update();
         if(e->button()==Qt::RightButton){
             if(hit>=0&&contextRequested_){
                 const auto pos=e->globalPosition().toPoint();
@@ -279,22 +305,22 @@ protected:
             }
             if(clipcore::valid_transform(t))layers_[size_t(selected_)].transform=t;
         }
-        e->accept();return true;
+        update();e->accept();return true;
     }
     bool endDrag(QMouseEvent* e){
         if(e->button()!=Qt::LeftButton||!dragging_)return false;
         dragging_=false;cropDragging_=false;clearGuides();
         if(changed_)changed_();
-        e->accept();return true;
+        update();e->accept();return true;
     }
     void keyPressEvent(QKeyEvent* e) override{
-        double dx=0,dy=0;
-        const double step=(e->modifiers()&Qt::ShiftModifier)?10:1;
+        int dx=0,dy=0;
+        const int step=(e->modifiers()&Qt::ShiftModifier)?10:1;
         switch(e->key()){
-            case Qt::Key_Left:dx=-step/1080;break;
-            case Qt::Key_Right:dx=step/1080;break;
-            case Qt::Key_Up:dy=-step/1920;break;
-            case Qt::Key_Down:dy=step/1920;break;
+            case Qt::Key_Left:dx=-step;break;
+            case Qt::Key_Right:dx=step;break;
+            case Qt::Key_Up:dy=-step;break;
+            case Qt::Key_Down:dy=step;break;
             default:QWidget::keyPressEvent(e);return;
         }
         bool moved=false;
@@ -303,12 +329,12 @@ protected:
             if(!dragging_&&selected_>=0&&size_t(selected_)<layers_.size()){
                 auto& l=layers_[size_t(selected_)];
                 if(l.visible&&!l.locked){
-                    auto t=clipcore::move_transform(l.transform,dx,dy);
+                    auto t=clipcore::nudge_transform(l.transform,dx,dy,canvasSize_);
                     if(clipcore::valid_transform(t)){l.transform=t;moved=true;}
                 }
             }
         }
-        if(moved&&changed_)changed_();
+        if(moved){update();if(changed_)changed_();}
         e->accept();
     }
     void mousePressEvent(QMouseEvent* e) override{if(!beginDrag(e))QWidget::mousePressEvent(e);}
@@ -320,30 +346,22 @@ public:
         setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
         setMouseTracking(true);
         setFocusPolicy(Qt::StrongFocus);
-        setAttribute(Qt::WA_NativeWindow);setAttribute(Qt::WA_DontCreateNativeAncestors);
-        setAttribute(Qt::WA_PaintOnScreen);setAttribute(Qt::WA_NoSystemBackground);
         setAttribute(Qt::WA_OpaquePaintEvent);
-        winId();
-        if(windowHandle()){
-            windowHandle()->installEventFilter(this);
-            connect(windowHandle(),&QWindow::visibleChanged,this,[this](bool visible){
-                if(visible)QTimer::singleShot(0,this,[this]{createDisplay();});
-                else destroyDisplay();
-            });
-            connect(windowHandle(),&QWindow::screenChanged,this,[this](QScreen*){
-                destroyDisplay();
-                QTimer::singleShot(0,this,[this]{createDisplay();});
-            });
-        }
+        repaintTimer_.setInterval(40);
+        connect(&repaintTimer_,&QTimer::timeout,this,[this]{update();});
     }
-    ~VideoCanvas() override{
-        shutdown();
-        if(windowHandle()){windowHandle()->removeEventFilter(this);disconnect(windowHandle(),nullptr,this,nullptr);}
+    ~VideoCanvas() override{shutdown();}
+    void setPreview(bool on){enabled_=on;if(on)startRendering();else stopRendering();}
+    void shutdown(){enabled_=false;stopRendering();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();}
+    clipcore::CanvasSize canvasSize() const{
+        std::lock_guard<std::mutex> lock(mutex_);return canvasSize_;
     }
-    void setPreview(bool on){enabled_=on;if(on)createDisplay();else destroyDisplay();}
-    void shutdown(){enabled_=false;destroyDisplay();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();}
+    void setCanvasSize(clipcore::CanvasSize size){
+        if(!clipcore::valid_canvas_size(size))return;
+        std::lock_guard<std::mutex> lock(mutex_);canvasSize_=size;
+    }
     void setSelectionHandler(std::function<void(int)> f){selectionChanged_=std::move(f);}
-    void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;cropDragging_=false;clearGuides();}
+    void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;cropDragging_=false;clearGuides();update();}
     void setChangedHandler(std::function<void()> f){changed_=std::move(f);}
     void setContextHandler(std::function<void(int,QPoint)> f){contextRequested_=std::move(f);}
     bool layerVisible(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].visible;}
