@@ -48,5 +48,20 @@ int main() {
     assert(!valid_transform(invalid));
     invalid=t;invalid.rect.w=0;
     assert(!valid_transform(invalid));
+    Rect oversized{-.5,-.4,2,1.8};
+    auto corner=handle(oversized,Left|Top,.02,.02);
+    assert(corner.x==.02&&corner.y==.02);
+    assert(pick_grip(oversized,.02,.02,.04,.04,.02,.02)==(Left|Top));
+    assert(pick_grip(oversized,.5,.98,.04,.04,.02,.02)==Bottom);
+    auto edge=resize_grip(t,Right,.4,0);
+    assert(std::abs(edge.rect.w-1.2)<1e-8&&std::abs(edge.rect.h-.6)<1e-8);
+    auto free=resize_grip(t,Right,.4,0,true);
+    assert(free.stretch&&std::abs(free.rect.w-1.2)<1e-8&&free.rect.h==t.rect.h);
+    auto fit=visible_rect(fit_transform(t,16.0/9.0,false));
+    assert(std::abs(fit.w-1)<1e-8&&fit.h<1);
+    auto fill=visible_rect(fit_transform(t,16.0/9.0,true));
+    assert(std::abs(fill.h-1)<1e-8&&fill.w>1);
+    auto centered=visible_rect(center_transform(c));
+    assert(std::abs(centered.x+centered.w/2-.5)<1e-8);
     std::cout<<"Layout geometry tests passed\n";
 }
