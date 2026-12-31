@@ -33,6 +33,9 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QDoubleSpinBox>
+#include <QToolButton>
+#include <QInputDialog>
+#include <util/config-file.h>
 #include <QMessageBox>
 #ifndef CAPTUREIQ_BUILD
 #define CAPTUREIQ_BUILD 0
@@ -41,7 +44,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.7.2-dev"
+#define CAPTUREIQ_VERSION "0.7.3-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -64,7 +67,7 @@ bool collect(void* context, obs_source_t* source) {
     return true;
 }
 
-// Keep the native display itself portrait, not a wide display with black bars.
+// Keep the preview widget portrait, not a wide display with black bars.
 class PortraitHost final : public QWidget {
     QStackedWidget* stack_;
 protected:
@@ -94,6 +97,12 @@ class ShortsDock final : public QWidget {
     bool pending_{};
     QString savedJson_;
     static constexpr const char* layoutKey="captureiq_shorts_layout_v1";
+    static constexpr const char* resolutionKey="captureiq_shorts_resolution_mode";
+    static constexpr const char* widthKey="captureiq_shorts_resolution_width";
+    enum ResolutionMode { Recording=0,Base=1,Manual=2 };
+    ResolutionMode resolutionMode_{Recording};
+    int manualWidth_{1080};
+    QToolButton* format_{};
     QLabel* status_;
     QTimer* timer_;
     QLabel* updateLink_{};
@@ -104,6 +113,75 @@ class ShortsDock final : public QWidget {
     std::future<captureiq::UpdateHttpResult> updateFuture_;
     QString updateTag_;
     bool dockTabActive_{true};
+    static clipcore::CanvasSize recordingSize(const obs_video_info& video){
+        uint32_t w=video.output_width,h=video.output_height;
+        // The global video output may be overridden by advanced recording scaling.
+        if(auto* config=obs_frontend_get_profile_config()){
+            const auto value=[&](const char* section,const char* key){
+                return QString::fromUtf8(config_get_string(config,section,key));
+            };
+            if(value("Output","Mode").compare("Advanced",Qt::CaseInsensitive)==0){
+                QString override;
+                if(value("AdvOut","RecType").compare("FFmpeg",Qt::CaseInsensitive)==0){
+                    if(config_get_bool(config,"AdvOut","FFRescale"))override=value("AdvOut","FFRescaleRes");
+                }else if(value("AdvOut","RecEncoder").compare("none",Qt::CaseInsensitive)==0){
+                    if(config_get_int(config,"AdvOut","RescaleFilter")!=OBS_SCALE_DISABLE)
+                        override=value("AdvOut","RescaleRes");
+                }else if(config_get_int(config,"AdvOut","RecRescaleFilter")!=OBS_SCALE_DISABLE){
+                    override=value("AdvOut","RecRescaleRes");
+                }
+                static const QRegularExpression pattern(QStringLiteral("^([0-9]+)x([0-9]+)$"));
+                const auto match=pattern.match(override.trimmed());
+                if(match.hasMatch()){
+                    bool wok=false,hok=false;
+                    auto rw=match.captured(1).toUInt(&wok),rh=match.captured(2).toUInt(&hok);
+                    if(wok&&hok&&rw&&rh){w=rw;h=rh;}
+                }
+            }
+        }
+        return clipcore::portrait_resolution(w,h);
+    }
+    void applyResolution(){
+        if(!format_||!canvas_)return;
+        auto size=canvas_->canvasSize();
+        if(resolutionMode_==Manual)size=clipcore::portrait_resolution(manualWidth_,manualWidth_);
+        else{
+            obs_video_info video{};
+            if(obs_get_video_info(&video))
+                size=resolutionMode_==Base?clipcore::portrait_resolution(video.base_width,video.base_height):recordingSize(video);
+        }
+        canvas_->setCanvasSize(size);
+        const auto label=tr("9:16 · %1 × %2").arg(size.width).arg(size.height);
+        if(format_->text()!=label)format_->setText(label);
+    }
+    void setResolution(ResolutionMode mode,int width=1080){
+        resolutionMode_=mode;
+        if(mode==Manual)manualWidth_=clipcore::portrait_resolution(width,width).width;
+        applyResolution();requestSave();
+    }
+    void populateResolutionMenu(QMenu* menu){
+        menu->clear();
+        auto add=[&](const QString& name,ResolutionMode mode,int width=1080){
+            auto* action=menu->addAction(name);
+            action->setCheckable(true);
+            action->setChecked(resolutionMode_==mode&&(mode!=Manual||manualWidth_==width));
+            connect(action,&QAction::triggered,this,[this,mode,width]{setResolution(mode,width);});
+        };
+        add(tr("OBS-Aufnahme übernehmen (automatisch)"),Recording);
+        add(tr("OBS-Basisleinwand übernehmen (automatisch)"),Base);
+        menu->addSeparator();
+        for(const int width:{720,1080,1440,2160})
+            add(tr("%1 × %2").arg(width).arg(width/9*16),Manual,width);
+        auto* custom=menu->addAction(tr("Eigene Auflösung…"));
+        custom->setCheckable(true);
+        custom->setChecked(resolutionMode_==Manual&&manualWidth_!=720&&manualWidth_!=1080&&manualWidth_!=1440&&manualWidth_!=2160);
+        connect(custom,&QAction::triggered,this,[this]{
+            bool ok=false;
+            const int w=QInputDialog::getInt(this,tr("Eigene Hochformat-Auflösung"),
+                tr("Breite in Pixeln (9:16; nächstes Vielfaches von 18):"),canvas_->canvasSize().width,180,4320,18,&ok);
+            if(ok)setResolution(Manual,w);
+        });
+    }
     void syncPreview() {
         const bool active=preview_->isChecked() && dockTabActive_ && isVisible();
         if(active){stack_->setCurrentIndex(1);canvas_->setPreview(true);}
@@ -223,6 +301,8 @@ class ShortsDock final : public QWidget {
         const int row=rowForUuid(uuid),v=videoIndex(row);
         if(v<0||canvas_->layerLocked(v))return;
         const auto original=canvas_->transform(v);
+        const auto size=canvas_->canvasSize();
+        const double cw=size.width,ch=size.height;
         QDialog dialog(this);dialog.setWindowTitle(tr("Quelle bearbeiten"));
         QVBoxLayout layout(&dialog);
         QFormLayout form;layout.addLayout(&form);
@@ -230,10 +310,10 @@ class ShortsDock final : public QWidget {
             auto* box=new QDoubleSpinBox(&dialog);box->setRange(low,high);box->setDecimals(2);
             box->setValue(value);box->setSuffix(unit);form.addRow(name,box);return box;
         };
-        auto* x=field(tr("Position X"),original.rect.x*1080,-108000,108000," px");
-        auto* y=field(tr("Position Y"),original.rect.y*1920,-192000,192000," px");
-        auto* w=field(tr("Breite"),original.rect.w*1080,1.08,108000," px");
-        auto* h=field(tr("Höhe"),original.rect.h*1920,1.92,192000," px");
+        auto* x=field(tr("Position X"),original.rect.x*cw,-100*cw,100*cw," px");
+        auto* y=field(tr("Position Y"),original.rect.y*ch,-100*ch,100*ch," px");
+        auto* w=field(tr("Breite"),original.rect.w*cw,.001*cw,100*cw," px");
+        auto* h=field(tr("Höhe"),original.rect.h*ch,.001*ch,100*ch," px");
         auto* left=field(tr("Zuschnitt links"),original.crop.left*100,0,95," %");
         auto* top=field(tr("Zuschnitt oben"),original.crop.top*100,0,95," %");
         auto* right=field(tr("Zuschnitt rechts"),original.crop.right*100,0,95," %");
@@ -241,10 +321,10 @@ class ShortsDock final : public QWidget {
         QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);layout.addWidget(&buttons);
         connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
         connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
-            clipcore::Transform t{{x->value()/1080,y->value()/1920,w->value()/1080,h->value()/1920},
+            clipcore::Transform t{{x->value()/cw,y->value()/ch,w->value()/cw,h->value()/ch},
                                   {left->value()/100,top->value()/100,right->value()/100,bottom->value()/100},
                                   original.stretch};
-            if(std::abs(w->value()-original.rect.w*1080)>.011||std::abs(h->value()-original.rect.h*1920)>.011){
+            if(std::abs(w->value()-original.rect.w*cw)>.011||std::abs(h->value()-original.rect.h*ch)>.011){
                 if(std::abs(t.rect.w/t.rect.h-original.rect.w/original.rect.h)>.0001)t.stretch=true;
             }
             if(!clipcore::valid_transform(t)){
@@ -338,14 +418,19 @@ public:
         layout->setContentsMargins(6,6,6,6);
         layout->setSpacing(6);
         auto* header=new QHBoxLayout;
-        auto* format=new QLabel(tr("9:16 · 1080 × 1920"),this);
-        format->setToolTip(tr("CaptureIQ Shorts %1 (Build %2.%3) · Rechtsklick: Updates prüfen").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
-        format->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(format,&QLabel::customContextMenuRequested,this,[this,format](const QPoint& pos){
+        format_=new QToolButton(this);
+        format_->setText(tr("9:16 · 1080 × 1920"));
+        format_->setToolTip(tr("CaptureIQ Shorts %1 (Build %2.%3) · Auflösung wählen · Rechtsklick: Updates prüfen").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
+        auto* resolutionMenu=new QMenu(format_);
+        connect(resolutionMenu,&QMenu::aboutToShow,this,[this,resolutionMenu]{populateResolutionMenu(resolutionMenu);});
+        format_->setMenu(resolutionMenu);
+        format_->setPopupMode(QToolButton::InstantPopup);
+        format_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(format_,&QToolButton::customContextMenuRequested,this,[this](const QPoint& pos){
             QMenu menu(this);auto* check=menu.addAction(tr("Nach Updates suchen"));
-            if(menu.exec(format->mapToGlobal(pos))==check)checkForUpdate();
+            if(menu.exec(format_->mapToGlobal(pos))==check)checkForUpdate();
         });
-        header->addWidget(format);
+        header->addWidget(format_);
         header->addStretch();
         preview_=new QPushButton(tr("Vorschau starten"),this);
         preview_->setCheckable(true);
@@ -381,6 +466,7 @@ public:
         stack_->addWidget(paused);
         canvas_=new VideoCanvas(stack_);
         stack_->addWidget(canvas_);
+        applyResolution();
         stack_->setCurrentIndex(0);
         layout->addWidget(portrait,1);
         auto* addRow=new QHBoxLayout;
@@ -467,6 +553,7 @@ public:
         updateTools();
     }
     void refresh(){
+        applyResolution();
         std::vector<clipcore::Input> inputs;
         obs_enum_sources(collect,&inputs);
         if(selection_.update(std::move(inputs))){
@@ -487,9 +574,15 @@ public:
     void saveLayout(obs_data_t* data){
         // While loading, keep the already supplied data instead of saving an empty UI.
         if(!ready_){
-            if(pending_)obs_data_set_string(data,layoutKey,savedJson_.toUtf8().constData());
+            if(pending_){
+                obs_data_set_string(data,layoutKey,savedJson_.toUtf8().constData());
+                obs_data_set_int(data,resolutionKey,resolutionMode_);
+                obs_data_set_int(data,widthKey,manualWidth_);
+            }
             return;
         }
+        obs_data_set_int(data,resolutionKey,resolutionMode_);
+        obs_data_set_int(data,widthKey,manualWidth_);
         QJsonArray rows;
         for(int i=0;i<layers_->count();++i){
             QJsonObject row;
@@ -514,6 +607,10 @@ public:
     void queueLayout(obs_data_t* data){
         ready_=false;pending_=true;
         savedJson_=QString::fromUtf8(obs_data_get_string(data,layoutKey));
+        const auto mode=obs_data_get_int(data,resolutionKey);
+        resolutionMode_=mode>=Recording&&mode<=Manual?static_cast<ResolutionMode>(mode):Recording;
+        const auto width=obs_data_get_int(data,widthKey);
+        manualWidth_=width>=180&&width<=4320?clipcore::portrait_resolution(uint32_t(width),uint32_t(width)).width:1080;
         // OBS finishes restoring public sources before the next UI event.
         QTimer::singleShot(0,this,[this]{finishCollection();});
     }
@@ -569,6 +666,7 @@ public:
     void resetCollection(){
         // Cleanup occurs after the old scene collection was unloaded.
         ready_=false;pending_=false;savedJson_.clear();clearLayout();
+        resolutionMode_=Recording;manualWidth_=1080;applyResolution();
     }
     void bindDockVisibility() {
         // QDockWidget::visibilityChanged also fires when a tabified dock is
