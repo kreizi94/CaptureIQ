@@ -1,28 +1,19 @@
-# CaptureIQ — Entwicklungsstand 0.2-dev (privater Arbeitsname)
+# CaptureIQ — Entwicklungsstand 0.5-dev
 
-Dieses Paket ist **kein installierbares OBS-Plugin**. Es enthält die erste plattformneutrale Logik der Recording Engine und den Architekturentwurf. Es wurde unter Linux mit GCC und C++17 getestet; OBS, macOS und Windows wurden nicht getestet. Noch kein Code aus Nightcut oder Source Record integriert.
+CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
-## Test ohne externe Bibliotheken
-```sh
-c++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/replay_test.cpp -o replay_test
-./replay_test
-```
-Alternativ mit CMake 3.20+:
+Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau, Auswahlrahmen, Maus-Griffe, Zuschnitt und Speicherung je OBS-Szenensammlung. **Es findet noch keine separate Aufnahme, Analyse oder Clip-Produktion statt.** Der neue native Build und Laufzeittest sind offen.
+
+## Entwicklung
+- [Native Bedienung und Abnahme](native/README.md)
+- [Architektur](docs/ARCHITEKTUR.md)
+- Manueller GitHub-Actions-Workflow **Native macOS dock (experimental)** für Test-Builds; kein automatischer Build bei Push.
+
+## SDK-unabhängige Tests
 ```sh
 cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Der Test prüft fehlende Quellen, Lücken, zusammenhängende Intervalle, Namensänderungen, Pufferablauf und ungültige Einträge. Zeiten im Kern sind Nanosekunden relativ zum Sitzungsbeginn; Testwerte sind bewusst klein. Der Kern verwaltet weder Mediendateien noch Encoderdaten und ist momentan für Aufrufe über einen einzelnen Kontrollthread gedacht. Er ist eine Vorstufe, keine Synchronisationsgarantie.
-
-## Nächster Meilenstein
-OBS SDK und unterstützte OBS-Versionen bestimmen und den nativen Adapter bauen: Quellen identifizieren, sichere Aufnahme-/Stopp-Ereignisse verbinden, Medienzeitstempel abbilden und echte Aufnahmen überprüfen. Der Source-Record-Adapter ist ein Übergang für die erste Integration, keine dauerhafte Nutzerabhängigkeit.
-
-Siehe docs/ARCHITEKTUR.md.
-
-## 0.2-dev: Quellen-Dock
-Der Stand enthält zusätzlich einen nativen OBS/Qt-Adapter als unkompilierten Quellcode, eine separat getestete UUID-basierte Auswahl und ein optionales CMake-Buildziel. Siehe native/README.md. Kein installierbares macOS-/Windows-Binary; keine echte Aufnahme aktiv. 
-
-## Automatisierte Tests
-Der Workflow **Core tests** soll manuell in GitHub Actions auf macOS und Windows ausgeführt werden. Er baut bewusst nur den SDK-unabhängigen Kern, kein OBS-Plugin. Keine automatischen kostenrelevanten Build-Jobs bei Push. Vor einem nativen Build muss die passende OBS/Qt-SDK-Version festgelegt werden.
+Der Metadatenkern prüft Pufferabdeckung ohne echte Medien, die Quellenauswahl nutzt stabile UUIDs, die Geometrietests prüfen Position, Zuschnitt und Skalierung. Der nächste Meilenstein nach der visuellen Abnahme ist die separate Medienaufnahme mit gemeinsamen Zeitstempeln. Noch kein Code aus Nightcut oder Source Record integriert.

@@ -1,7 +1,7 @@
 # Technisches Fundament — Shortform zuerst
 
 ## Produktumfang
-macOS (zunächst Apple Silicon) und Windows (zunächst x64); kostenloser lokaler Workflow ohne verpflichtende Cloud-API. V1: Clips/Shorts 9:16. 16:9-Longform folgt später. COD Multiplayer zuerst, dann Warzone, DMZ und Battlefield 6; Universalmodus als späterer Fallback. Kein Ausbau anderer Spielprofile.
+macOS (zunächst Apple Silicon) und Windows (zunächst x64); kostenloser lokaler Workflow ohne verpflichtende Cloud-API. CaptureIQ Shorts ist das erste eigenständige Plugin für 9:16. CaptureIQ Studio folgt später als eigenständiges Plugin für 16:9-Longform. Beide sollen CaptureIQ Core gemeinsam nutzen (Aufnahme, Puffer, Analyse, Marker, Spielprofile, Medien und Export-Grundlagen); eine gemeinsame Ressourcennutzung wird erst implementiert und getestet. COD Multiplayer zuerst, dann Warzone, DMZ und Battlefield 6; Universalmodus als späterer Fallback. Kein Ausbau anderer Spielprofile.
 
 ## Module und Verantwortlichkeiten
 
@@ -40,7 +40,7 @@ Native OBS-Vorschau mit eigener, temporärer privater Komposition als Zielarchit
 Nächster UI-Meilenstein: Einstellungen aus dem Hauptdock herauslösen, native Video-Leinwand mit mindestens Gameplay und Facecam tatsächlich anzeigen, Quellen unabhängig verschieben und Vorschau pausieren. Erst darauf folgt die produktive separate Quellenaufnahme. Bis dahin bleibt die bestehende Testversion unverändert; die Layout-Funktion ist noch nicht implementiert.
 
 ## Layout und Export
-Nur Vorschau deaktivieren, niemals die Quelle selbst. Layout als versionierte Parameter auf unabhängiger 1080×1920-Ausgabeleinwand; gerendert erst bei Bedarf. Separate Originalmedien erhalten. Gemeinsames Timeline-Modell beschreibt Medien-ID, Originalname, In/Out, Zeitbasis, Spuren, Layout, Marker & Untertitel. Editierbarer Export verweist möglichst direkt auf Originaldateien. Spurnamen ggf. über programmspezifischen Importadapter setzen; XML allein garantiert keine Übernahme aller Effekte/Spurnamen. Falls Medien aus Replay flüchtig wären, sie vor Export dauerhaft sichern. MP4 enthält die fertige Komposition. Originaldateien nie überschreiben.
+Nur Vorschau deaktivieren, niemals die Quelle selbst. Layout als versionierte Parameter auf unabhängiger 1080×1920-Ausgabeleinwand; der Shorts-Prototyp speichert Quellen-UUID, Ebenenreihenfolge, Position, Skalierung und Zuschnitt im eigenen Feld der OBS-Szenensammlung.  gerendert erst bei Bedarf. Separate Originalmedien erhalten. Gemeinsames Timeline-Modell beschreibt Medien-ID, Originalname, In/Out, Zeitbasis, Spuren, Layout, Marker & Untertitel. Editierbarer Export verweist möglichst direkt auf Originaldateien. Spurnamen ggf. über programmspezifischen Importadapter setzen; XML allein garantiert keine Übernahme aller Effekte/Spurnamen. Falls Medien aus Replay flüchtig wären, sie vor Export dauerhaft sichern. MP4 enthält die fertige Komposition. Originaldateien nie überschreiben.
 
 ## Installation und Lizenz
 Native Paketierungen für Apple Silicon und Windows x64, passende OBS-Version und Architektur prüfen. Signierung/notarization und Windows-Signierung sind separate Release-Aufgaben. Lokale Worker und benötigte Bibliotheken paketieren oder über einen integrierten, optionalen Modelldownload beziehen (Größe, Lizenz, Prüfsummen, Offline-Status anzeigen). Keine obligatorische manuelle Terminalinstallation als Produktziel. System-Hardwarebeschleunigung über kompatible Backends, CPU-Fallback; keine pauschale Performancegarantie.
