@@ -1,8 +1,8 @@
-# CaptureIQ — Entwicklungsstand 0.6.3-dev
+# CaptureIQ — Entwicklungsstand 0.7.0-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
-Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau, Auswahlrahmen, Maus-Griffe, Zuschnitt und Speicherung je OBS-Szenensammlung. **Es findet noch keine separate Aufnahme, Analyse oder Clip-Produktion statt.** Der neue native Build und Laufzeittest sind offen.
+Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau, acht sichtbare Maus-Griffe, Zuschnitt per Option, freie Skalierung per Shift, lokales Quellen-Kontextmenü und Speicherung je OBS-Szenensammlung. **Es findet noch keine separate Aufnahme, Analyse oder Clip-Produktion statt.** Der neue native Build und Laufzeittest sind offen.
 
 ## Entwicklung
 - [Native Bedienung und Abnahme](native/README.md)

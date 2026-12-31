@@ -26,6 +26,13 @@
 #include <QNetworkRequest>
 #include <QNetworkReply>
 #include <QRegularExpression>
+#include <QMenu>
+#include <QAction>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QDoubleSpinBox>
+#include <QMessageBox>
 #ifndef CAPTUREIQ_BUILD
 #define CAPTUREIQ_BUILD 0
 #endif
@@ -33,7 +40,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.6.3-dev"
+#define CAPTUREIQ_VERSION "0.7.0-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -81,13 +88,6 @@ class ShortsDock final : public QWidget {
     QListWidget* layers_;
     QPushButton* preview_;
     QPushButton* add_;
-    QPushButton* smaller_;
-    QPushButton* larger_;
-    QPushButton* back_;
-    QPushButton* front_;
-    QPushButton* remove_;
-    QPushButton* crop_;
-    QPushButton* resetCrop_;
     bool ready_{};
     bool pending_{};
     QString savedJson_;
@@ -178,13 +178,112 @@ class ShortsDock final : public QWidget {
         else if(!x.video)name+=tr(" (Audio)");
         return name;
     }
-    void updateTools(){
-        const int row=layers_->currentRow(), v=videoIndex(row);
-        remove_->setEnabled(row>=0);
-        smaller_->setEnabled(v>=0);larger_->setEnabled(v>=0);
-        back_->setEnabled(v>0);front_->setEnabled(v>=0&&v+1<canvas_->count());
-        crop_->setEnabled(v>=0);resetCrop_->setEnabled(v>=0);
-        add_->setEnabled(available_->currentIndex()>=0);
+    void updateTools(){add_->setEnabled(available_->currentIndex()>=0);}
+    int rowForUuid(const QString& uuid)const{
+        for(int i=0;i<layers_->count();++i)if(layers_->item(i)->data(Qt::UserRole).toString()==uuid)return i;
+        return -1;
+    }
+    void refreshLayerLabel(int row){
+        if(row<0||row>=layers_->count())return;
+        auto* item=layers_->item(row);
+        const auto id=item->data(Qt::UserRole).toString().toStdString();
+        for(const auto& x:selection_.inputs())if(x.uuid==id){
+            auto name=label(x);const int v=videoIndex(row);
+            if(v>=0){
+                if(!canvas_->layerVisible(v))name+=tr(" · ausgeblendet");
+                if(canvas_->layerLocked(v))name+=tr(" · gesperrt");
+            }
+            item->setText(name);break;
+        }
+    }
+    void editTransform(const QString& uuid){
+        const int row=rowForUuid(uuid),v=videoIndex(row);
+        if(v<0||canvas_->layerLocked(v))return;
+        const auto original=canvas_->transform(v);
+        QDialog dialog(this);dialog.setWindowTitle(tr("Quelle bearbeiten"));
+        QVBoxLayout layout(&dialog);
+        QFormLayout form;layout.addLayout(&form);
+        auto field=[&](const QString& name,double value,double low,double high,const QString& unit){
+            auto* box=new QDoubleSpinBox(&dialog);box->setRange(low,high);box->setDecimals(2);
+            box->setValue(value);box->setSuffix(unit);form.addRow(name,box);return box;
+        };
+        auto* x=field(tr("Position X"),original.rect.x*1080,-108000,108000," px");
+        auto* y=field(tr("Position Y"),original.rect.y*1920,-192000,192000," px");
+        auto* w=field(tr("Breite"),original.rect.w*1080,1.08,108000," px");
+        auto* h=field(tr("Höhe"),original.rect.h*1920,1.92,192000," px");
+        auto* left=field(tr("Zuschnitt links"),original.crop.left*100,0,95," %");
+        auto* top=field(tr("Zuschnitt oben"),original.crop.top*100,0,95," %");
+        auto* right=field(tr("Zuschnitt rechts"),original.crop.right*100,0,95," %");
+        auto* bottom=field(tr("Zuschnitt unten"),original.crop.bottom*100,0,95," %");
+        QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);layout.addWidget(&buttons);
+        connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+            clipcore::Transform t{{x->value()/1080,y->value()/1920,w->value()/1080,h->value()/1920},
+                                  {left->value()/100,top->value()/100,right->value()/100,bottom->value()/100},
+                                  original.stretch};
+            if(std::abs(w->value()-original.rect.w*1080)>.011||std::abs(h->value()-original.rect.h*1920)>.011){
+                if(std::abs(t.rect.w/t.rect.h-original.rect.w/original.rect.h)>.0001)t.stretch=true;
+            }
+            if(!clipcore::valid_transform(t)){
+                QMessageBox::warning(&dialog,tr("Ungültiger Zuschnitt"),tr("Gegenüberliegende Zuschnitte dürfen zusammen höchstens 95 % betragen."));return;
+            }
+            const int current=videoIndex(rowForUuid(uuid));
+            if(current>=0&&!canvas_->layerLocked(current)){canvas_->setTransform(current,t);requestSave();}
+            dialog.accept();
+        });
+        dialog.exec();
+    }
+    void showLayerMenu(int row,const QPoint& global){
+        if(row<0||row>=layers_->count())return;
+        layers_->setCurrentRow(row);
+        const auto uuid=layers_->item(row)->data(Qt::UserRole).toString();
+        const int v=videoIndex(row);
+        QMenu menu(this);
+        QAction *visible=nullptr,*locked=nullptr,*edit=nullptr,*center=nullptr,*fit=nullptr,*fill=nullptr,*reset=nullptr,*resetCrop=nullptr,*back=nullptr,*front=nullptr,*bottom=nullptr,*top=nullptr;
+        if(v>=0){
+            visible=menu.addAction(tr("Sichtbar"));visible->setCheckable(true);visible->setChecked(canvas_->layerVisible(v));
+            locked=menu.addAction(tr("Position sperren"));locked->setCheckable(true);locked->setChecked(canvas_->layerLocked(v));
+            menu.addSeparator();
+            auto* transform=menu.addMenu(tr("Position & Größe"));transform->setEnabled(!canvas_->layerLocked(v));
+            edit=transform->addAction(tr("Werte bearbeiten…"));
+            center=transform->addAction(tr("Zentrieren"));
+            fit=transform->addAction(tr("In Leinwand einpassen"));
+            fill=transform->addAction(tr("Leinwand ausfüllen"));
+            resetCrop=transform->addAction(tr("Zuschnitt zurücksetzen"));
+            reset=transform->addAction(tr("Transformation zurücksetzen"));
+            auto* order=menu.addMenu(tr("Ebenenreihenfolge"));
+            front=order->addAction(tr("Eine Ebene nach vorne"));front->setEnabled(v+1<canvas_->count());
+            back=order->addAction(tr("Eine Ebene nach hinten"));back->setEnabled(v>0);
+            top=order->addAction(tr("Ganz nach vorne"));top->setEnabled(v+1<canvas_->count());
+            bottom=order->addAction(tr("Ganz nach hinten"));bottom->setEnabled(v>0);
+            menu.addSeparator();
+        }
+        auto* remove=menu.addAction(tr("Aus CaptureIQ entfernen"));
+        auto* chosen=menu.exec(global);
+        if(!chosen)return;
+        const int current=rowForUuid(uuid), index=videoIndex(current);
+        if(current<0)return;
+        if(chosen==remove){removeRow(current);updatePicker();requestSave();return;}
+        if(index<0)return;
+        if(chosen==visible){canvas_->setLayerVisible(index,visible->isChecked());refreshLayerLabel(current);requestSave();return;}
+        if(chosen==locked){canvas_->setLayerLocked(index,locked->isChecked());refreshLayerLabel(current);requestSave();return;}
+        if(chosen==front||chosen==back){moveRow(current,chosen==front?1:-1);return;}
+        if(chosen==top||chosen==bottom){
+            while(true){const int r=rowForUuid(uuid),i=videoIndex(r);
+                if(i<0||(chosen==top?i+1>=canvas_->count():i<=0))break;
+                moveRow(r,chosen==top?1:-1);
+                if(rowForUuid(uuid)==r)break;}
+            return;
+        }
+        if(canvas_->layerLocked(index))return;
+        if(chosen==edit){editTransform(uuid);return;}
+        auto t=canvas_->transform(index);
+        if(chosen==center)t=clipcore::center_transform(t);
+        else if(chosen==fit||chosen==fill)t=clipcore::fit_transform(t,canvas_->sourceAspect(index),chosen==fill);
+        else if(chosen==resetCrop)t.crop={};
+        else if(chosen==reset)t=clipcore::fit_transform({{0,0,1,1},{},false},canvas_->sourceAspect(index),false);
+        else return;
+        canvas_->setTransform(index,t);requestSave();
     }
     void updatePicker(){
         const QString previous=available_->currentData().toString();
@@ -255,23 +354,12 @@ public:
         layers_->setMaximumHeight(100);
         layers_->setMinimumHeight(55);
         layout->addWidget(layers_);
-        auto* tools=new QHBoxLayout;
-        smaller_=new QPushButton(tr("−"),this);
-        larger_=new QPushButton(tr("+"),this);
-        back_=new QPushButton(tr("↓"),this);
-        front_=new QPushButton(tr("↑"),this);
-        remove_=new QPushButton(tr("Entfernen"),this);
-        smaller_->setToolTip(tr("Verkleinern"));larger_->setToolTip(tr("Vergrößern"));
-        back_->setToolTip(tr("Eine Ebene nach hinten"));front_->setToolTip(tr("Eine Ebene nach vorne"));
-        tools->addWidget(smaller_);tools->addWidget(larger_);tools->addWidget(back_);tools->addWidget(front_);tools->addWidget(remove_);
-        layout->addLayout(tools);
-        auto* cropTools=new QHBoxLayout;
-        crop_=new QPushButton(tr("Zuschneiden"),this);
-        crop_->setCheckable(true);
-        crop_->setToolTip(tr("Grüne Griffe: Kanten der ausgewählten Quelle zuschneiden"));
-        resetCrop_=new QPushButton(tr("Zuschnitt zurücksetzen"),this);
-        cropTools->addWidget(crop_);cropTools->addWidget(resetCrop_);
-        layout->addLayout(cropTools);
+        canvas_->setToolTip(tr("Ziehen: verschieben · Griffe: skalieren · Option: zuschneiden · Shift: frei skalieren · Rechtsklick: bearbeiten"));
+        layers_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(layers_,&QListWidget::customContextMenuRequested,this,[this](const QPoint& pos){
+            if(auto* item=layers_->itemAt(pos))showLayerMenu(layers_->row(item),layers_->viewport()->mapToGlobal(pos));
+        });
+        canvas_->setContextHandler([this](int i,QPoint pos){showLayerMenu(rowForVideo(i),pos);});
         status_=new QLabel(tr("Layout-Test · Keine zusätzliche Aufnahme"),this);
         status_->setWordWrap(true);layout->addWidget(status_);
         connect(preview_,&QPushButton::toggled,this,[this](bool on){
@@ -294,13 +382,6 @@ public:
             updatePicker();
             requestSave();
         });
-        connect(remove_,&QPushButton::clicked,this,[this]{removeRow(layers_->currentRow());updatePicker();requestSave();});
-        connect(back_,&QPushButton::clicked,this,[this]{moveRow(layers_->currentRow(),-1);});
-        connect(front_,&QPushButton::clicked,this,[this]{moveRow(layers_->currentRow(),1);});
-        connect(smaller_,&QPushButton::clicked,this,[this]{canvas_->scaleSelected(0.9);});
-        connect(larger_,&QPushButton::clicked,this,[this]{canvas_->scaleSelected(1.0/0.9);});
-        connect(crop_,&QPushButton::toggled,this,[this](bool on){canvas_->setCropMode(on);});
-        connect(resetCrop_,&QPushButton::clicked,this,[this]{canvas_->resetCrop();});
         canvas_->setChangedHandler([this]{requestSave();});
         connect(layers_,&QListWidget::currentRowChanged,this,[this](int i){canvas_->select(videoIndex(i));updateTools();});
         connect(available_,&QComboBox::currentIndexChanged,this,[this](int){updateTools();});
@@ -338,9 +419,7 @@ public:
                 auto* item=layers_->item(i);
                 const auto id=item->data(Qt::UserRole).toString().toStdString();
                 if(!selection_.selected(id)){removeRow(i);continue;}
-                for(const auto& x:selection_.inputs())if(x.uuid==id){
-                    item->setText(label(x));break;
-                }
+                refreshLayerLabel(i);
             }
             updatePicker();
         }
@@ -364,6 +443,9 @@ public:
                 auto t=canvas_->transform(videoIndex(i));
                 auto r=t.rect;auto c=t.crop;
                 row["transform"]=QJsonArray{r.x,r.y,r.w,r.h,c.left,c.top,c.right,c.bottom};
+                row["stretch"]=t.stretch;
+                row["visible"]=canvas_->layerVisible(videoIndex(i));
+                row["locked"]=canvas_->layerLocked(videoIndex(i));
             }
             rows.append(row);
         }
@@ -406,9 +488,12 @@ public:
                     auto values=row.value("transform").toArray();
                     if(values.size()==8&&std::all_of(values.begin(),values.end(),[](const auto& v){return v.isDouble();})){
                         clipcore::Transform t{{values[0].toDouble(),values[1].toDouble(),values[2].toDouble(),values[3].toDouble()},
-                            {values[4].toDouble(),values[5].toDouble(),values[6].toDouble(),values[7].toDouble()}};
+                            {values[4].toDouble(),values[5].toDouble(),values[6].toDouble(),values[7].toDouble()},row.value("stretch").toBool(false)};
                         canvas_->setTransform(canvas_->count()-1,t);
                     }
+                    canvas_->setLayerVisible(canvas_->count()-1,row.value("visible").toBool(true));
+                    canvas_->setLayerLocked(canvas_->count()-1,row.value("locked").toBool(false));
+                    refreshLayerLabel(layers_->count()-1);
                 }
             }
         }

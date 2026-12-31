@@ -11,7 +11,7 @@ endif()
 if(NOT ci_attempt MATCHES "^[0-9]+$")
   set(ci_attempt 0)
 endif()
-target_compile_definitions(captureiq-dock PRIVATE CAPTUREIQ_BUILD=${ci_build} CAPTUREIQ_BUILD_ATTEMPT=${ci_attempt} CAPTUREIQ_VERSION="0.6.3-dev")
+target_compile_definitions(captureiq-dock PRIVATE CAPTUREIQ_BUILD=${ci_build} CAPTUREIQ_BUILD_ATTEMPT=${ci_attempt} CAPTUREIQ_VERSION="0.7.0-dev")
 set_target_properties_obs(captureiq-dock PROPERTIES PREFIX "")
 set_target_properties(captureiq-dock PROPERTIES
   BUILD_WITH_INSTALL_RPATH TRUE
