@@ -7,6 +7,7 @@
 #include <QWindow>
 #include <QScreen>
 #include <QMouseEvent>
+#include <QKeyEvent>
 #include <QShowEvent>
 #include <QHideEvent>
 #include <QResizeEvent>
@@ -36,6 +37,8 @@ class VideoCanvas final : public QWidget {
     bool dragCrop_{};
     bool dragFree_{};
     std::atomic_bool cropDragging_{false};
+    std::atomic<int> snapX_{-1},snapY_{-1};
+    void clearGuides(){snapX_=-1;snapY_=-1;}
     QPointF dragStart_;
     clipcore::Transform dragOriginal_;
     std::function<void()> changed_;
@@ -84,7 +87,7 @@ class VideoCanvas final : public QWidget {
             display_=nullptr;
         }
         setShowing(false);
-        dragging_=false;cropDragging_=false;
+        dragging_=false;cropDragging_=false;clearGuides();
     }
     static void box(gs_effect_t* effect,float x,float y,float w,float h){
         gs_matrix_push();
@@ -155,6 +158,14 @@ class VideoCanvas final : public QWidget {
                         box(effect,float(p.x*view.w-g/2),float(p.y*view.h-g/2),g,g);
                     }
                 }
+                const int sx=self->snapX_.load(),sy=self->snapY_.load();
+                if((sx>=0||sy>=0)&&view.w>=2&&view.h>=2){
+                    vec4_set(&color,0.98f,0.75f,0.25f,0.9f);
+                    gs_effect_set_vec4(gs_effect_get_param_by_name(effect,"color"),&color);
+                    const float line=std::max(1.0f,d/2);
+                    if(sx>=0)box(effect,std::clamp(float(view.w*sx/2)-line/2,0.f,float(view.w)-line),0,line,float(view.h));
+                    if(sy>=0)box(effect,0,std::clamp(float(view.h*sy/2)-line/2,0.f,float(view.h)-line),float(view.w),line);
+                }
             }
         }
         gs_matrix_pop();gs_projection_pop();gs_viewport_pop();
@@ -211,7 +222,7 @@ protected:
                 if(layer.visible){
                     auto r=clipcore::visible_rect(layer.transform);
                     if(!layer.locked)edges=clipcore::pick_grip(r,x,y,10/v.w,10/v.h,marginX,marginY);
-                    if(edges||r.contains(x,y))hit=selected_;
+                    if(edges)hit=selected_; // Grips first, otherwise the topmost visible source.
                 }
             }
             if(hit<0)for(int i=int(layers_.size())-1;i>=0;--i)
@@ -228,6 +239,8 @@ protected:
             e->accept();return true;
         }
         if(hit<0)return false;
+        setFocus(Qt::MouseFocusReason);
+        clearGuides();
         if(!locked){
             dragEdges_=edges;
             dragStart_=e->position();
@@ -239,7 +252,7 @@ protected:
     }
     bool continueDrag(QMouseEvent* e){
         if(!dragging_)return false;
-        if(!(e->buttons()&Qt::LeftButton)){dragging_=false;cropDragging_=false;if(changed_)changed_();return false;}
+        if(!(e->buttons()&Qt::LeftButton)){dragging_=false;cropDragging_=false;clearGuides();if(changed_)changed_();return false;}
         const auto v=clipcore::viewport(width(),height());
         if(v.w<=0||v.h<=0)return false;
         const auto delta=e->position()-dragStart_;
@@ -254,18 +267,49 @@ protected:
         }
         std::lock_guard<std::mutex> lock(mutex_);
         if(selected_>=0&&size_t(selected_)<layers_.size()){
-            auto t=dragEdges_?(dragCrop_?clipcore::crop_edges(dragOriginal_,dragEdges_,cropDx,cropDy):
-                clipcore::resize_grip(dragOriginal_,dragEdges_,dx,dy,dragFree_)):
-                clipcore::move_transform(dragOriginal_,dx,dy);
-            layers_[size_t(selected_)].transform=t;
+            clipcore::Transform t;
+            if(dragEdges_){
+                clearGuides();
+                t=dragCrop_?clipcore::crop_edges(dragOriginal_,dragEdges_,cropDx,cropDy):
+                    clipcore::resize_grip(dragOriginal_,dragEdges_,dx,dy,dragFree_);
+            }else{
+                const bool bypass=e->modifiers().testFlag(Qt::ControlModifier);
+                const auto snapped=clipcore::snap_move(dragOriginal_,dx,dy,bypass?0:std::min(.05,8/v.w),bypass?0:std::min(.05,8/v.h));
+                t=snapped.transform;snapX_=snapped.x;snapY_=snapped.y;
+            }
+            if(clipcore::valid_transform(t))layers_[size_t(selected_)].transform=t;
         }
         e->accept();return true;
     }
     bool endDrag(QMouseEvent* e){
         if(e->button()!=Qt::LeftButton||!dragging_)return false;
-        dragging_=false;cropDragging_=false;
+        dragging_=false;cropDragging_=false;clearGuides();
         if(changed_)changed_();
         e->accept();return true;
+    }
+    void keyPressEvent(QKeyEvent* e) override{
+        double dx=0,dy=0;
+        const double step=(e->modifiers()&Qt::ShiftModifier)?10:1;
+        switch(e->key()){
+            case Qt::Key_Left:dx=-step/1080;break;
+            case Qt::Key_Right:dx=step/1080;break;
+            case Qt::Key_Up:dy=-step/1920;break;
+            case Qt::Key_Down:dy=step/1920;break;
+            default:QWidget::keyPressEvent(e);return;
+        }
+        bool moved=false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(!dragging_&&selected_>=0&&size_t(selected_)<layers_.size()){
+                auto& l=layers_[size_t(selected_)];
+                if(l.visible&&!l.locked){
+                    auto t=clipcore::move_transform(l.transform,dx,dy);
+                    if(clipcore::valid_transform(t)){l.transform=t;moved=true;}
+                }
+            }
+        }
+        if(moved&&changed_)changed_();
+        e->accept();
     }
     void mousePressEvent(QMouseEvent* e) override{if(!beginDrag(e))QWidget::mousePressEvent(e);}
     void mouseMoveEvent(QMouseEvent* e) override{if(!continueDrag(e))QWidget::mouseMoveEvent(e);}
@@ -275,6 +319,7 @@ public:
         setMinimumSize(1,1);
         setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
         setMouseTracking(true);
+        setFocusPolicy(Qt::StrongFocus);
         setAttribute(Qt::WA_NativeWindow);setAttribute(Qt::WA_DontCreateNativeAncestors);
         setAttribute(Qt::WA_PaintOnScreen);setAttribute(Qt::WA_NoSystemBackground);
         setAttribute(Qt::WA_OpaquePaintEvent);
@@ -298,12 +343,12 @@ public:
     void setPreview(bool on){enabled_=on;if(on)createDisplay();else destroyDisplay();}
     void shutdown(){enabled_=false;destroyDisplay();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();}
     void setSelectionHandler(std::function<void(int)> f){selectionChanged_=std::move(f);}
-    void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;cropDragging_=false;}
+    void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;cropDragging_=false;clearGuides();}
     void setChangedHandler(std::function<void()> f){changed_=std::move(f);}
     void setContextHandler(std::function<void(int,QPoint)> f){contextRequested_=std::move(f);}
     bool layerVisible(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].visible;}
     bool layerLocked(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].locked;}
-    void setLayerLocked(int i,bool locked){std::lock_guard<std::mutex> lock(mutex_);if(i>=0&&size_t(i)<layers_.size())layers_[size_t(i)].locked=locked;dragging_=false;cropDragging_=false;}
+    void setLayerLocked(int i,bool locked){std::lock_guard<std::mutex> lock(mutex_);if(i>=0&&size_t(i)<layers_.size())layers_[size_t(i)].locked=locked;dragging_=false;cropDragging_=false;clearGuides();}
     void setLayerVisible(int i,bool visible){
         Source source;
         {std::lock_guard<std::mutex> lock(mutex_);
@@ -355,7 +400,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if(from<0||to<0||static_cast<size_t>(from)>=layers_.size()||static_cast<size_t>(to)>=layers_.size())return false;
         std::swap(layers_[static_cast<size_t>(from)],layers_[static_cast<size_t>(to)]);
-        selected_=to;dragging_=false;cropDragging_=false;return true;
+        selected_=to;dragging_=false;cropDragging_=false;clearGuides();return true;
     }
     void clear(){
         while(count()>0)remove(count()-1);

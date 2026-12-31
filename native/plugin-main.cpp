@@ -41,7 +41,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.7.1-dev"
+#define CAPTUREIQ_VERSION "0.7.2-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -205,12 +205,15 @@ class ShortsDock final : public QWidget {
     }
     void refreshLayerLabel(int row){
         if(row<0||row>=layers_->count())return;
+        const QSignalBlocker blocker(layers_);
         auto* item=layers_->item(row);
         const auto id=item->data(Qt::UserRole).toString().toStdString();
         for(const auto& x:selection_.inputs())if(x.uuid==id){
             auto name=label(x);const int v=videoIndex(row);
             if(v>=0){
-                if(!canvas_->layerVisible(v))name+=tr(" · ausgeblendet");
+                item->setFlags(item->flags()|Qt::ItemIsUserCheckable);
+                item->setCheckState(canvas_->layerVisible(v)?Qt::Checked:Qt::Unchecked);
+                item->setToolTip(tr("Sichtbarkeit umschalten · Doppelklick: Position & Größe"));
                 if(canvas_->layerLocked(v))name+=tr(" · gesperrt");
             }
             item->setText(name);break;
@@ -259,6 +262,7 @@ class ShortsDock final : public QWidget {
         const auto uuid=layers_->item(row)->data(Qt::UserRole).toString();
         const int v=videoIndex(row);
         QMenu menu(this);
+        QAction *left=nullptr,*right=nullptr,*upper=nullptr,*lower=nullptr,*hCenter=nullptr,*vCenter=nullptr;
         QAction *visible=nullptr,*locked=nullptr,*edit=nullptr,*center=nullptr,*fit=nullptr,*fill=nullptr,*reset=nullptr,*resetCrop=nullptr,*back=nullptr,*front=nullptr,*bottom=nullptr,*top=nullptr;
         if(v>=0){
             visible=menu.addAction(tr("Sichtbar"));visible->setCheckable(true);visible->setChecked(canvas_->layerVisible(v));
@@ -267,6 +271,14 @@ class ShortsDock final : public QWidget {
             auto* transform=menu.addMenu(tr("Position & Größe"));transform->setEnabled(!canvas_->layerLocked(v));
             edit=transform->addAction(tr("Werte bearbeiten…"));
             center=transform->addAction(tr("Zentrieren"));
+            auto* align=transform->addMenu(tr("Ausrichten"));
+            left=align->addAction(tr("Linker Rand"));
+            hCenter=align->addAction(tr("Horizontal zentrieren"));
+            right=align->addAction(tr("Rechter Rand"));
+            align->addSeparator();
+            upper=align->addAction(tr("Oberer Rand"));
+            vCenter=align->addAction(tr("Vertikal zentrieren"));
+            lower=align->addAction(tr("Unterer Rand"));
             fit=transform->addAction(tr("In Leinwand einpassen"));
             fill=transform->addAction(tr("Leinwand ausfüllen"));
             resetCrop=transform->addAction(tr("Zuschnitt zurücksetzen"));
@@ -299,6 +311,8 @@ class ShortsDock final : public QWidget {
         if(chosen==edit){editTransform(uuid);return;}
         auto t=canvas_->transform(index);
         if(chosen==center)t=clipcore::center_transform(t);
+        else if(chosen==left||chosen==hCenter||chosen==right)t=clipcore::align_transform(t,chosen==left?0:chosen==right?2:1,-1);
+        else if(chosen==upper||chosen==vCenter||chosen==lower)t=clipcore::align_transform(t,-1,chosen==upper?0:chosen==lower?2:1);
         else if(chosen==fit||chosen==fill)t=clipcore::fit_transform(t,canvas_->sourceAspect(index),chosen==fill);
         else if(chosen==resetCrop)t.crop={};
         else if(chosen==reset)t=clipcore::fit_transform({{0,0,1,1},{},false},canvas_->sourceAspect(index),false);
@@ -381,7 +395,17 @@ public:
         layers_->setMaximumHeight(100);
         layers_->setMinimumHeight(55);
         layout->addWidget(layers_);
-        canvas_->setToolTip(tr("Ziehen: verschieben · Griffe: skalieren · Option: zuschneiden · Shift: frei skalieren · Rechtsklick: bearbeiten"));
+        canvas_->setToolTip(tr("Ziehen: verschieben & einrasten · Cmd: ohne Einrasten · Griffe: skalieren · Option: zuschneiden · Shift: frei skalieren · Pfeiltasten: 1 px, Shift: 10 px · Rechtsklick: bearbeiten"));
+        layers_->setToolTip(tr("Untere Einträge liegen vor oberen · Doppelklick: Position & Größe"));
+        connect(layers_,&QListWidget::itemChanged,this,[this](QListWidgetItem* item){
+            const int v=videoIndex(layers_->row(item));
+            if(v<0)return;
+            const bool visible=item->checkState()==Qt::Checked;
+            if(canvas_->layerVisible(v)!=visible){canvas_->setLayerVisible(v,visible);requestSave();}
+        });
+        connect(layers_,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem* item){
+            editTransform(item->data(Qt::UserRole).toString());
+        });
         layers_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(layers_,&QListWidget::customContextMenuRequested,this,[this](const QPoint& pos){
             if(auto* item=layers_->itemAt(pos))showLayerMenu(layers_->row(item),layers_->viewport()->mapToGlobal(pos));
@@ -403,8 +427,12 @@ public:
                 return;
             }
             auto* item=new QListWidgetItem(available_->currentText(),layers_);
-            item->setData(Qt::UserRole,id);
-            item->setData(videoRole,video);
+            {
+                const QSignalBlocker blocker(layers_);
+                item->setData(Qt::UserRole,id);
+                item->setData(videoRole,video);
+                refreshLayerLabel(layers_->count()-1);
+            }
             layers_->setCurrentRow(layers_->count()-1);
             updatePicker();
             requestSave();
@@ -509,6 +537,7 @@ public:
                 if(it->video&&!canvas_->add(uuid))continue;
                 selection_.set(it->uuid,true);
                 auto* item=new QListWidgetItem(label(*it),layers_);
+                const QSignalBlocker blocker(layers_);
                 item->setData(Qt::UserRole,uuid);
                 item->setData(videoRole,it->video);
                 if(it->video){
@@ -524,7 +553,7 @@ public:
                 }
             }
         }
-        if(layers_->count())layers_->setCurrentRow(0);
+        if(layers_->count()){layers_->setCurrentRow(0);canvas_->select(videoIndex(0));}
         pending_=false;ready_=true;updatePicker();
     }
     void pauseForCollection(){

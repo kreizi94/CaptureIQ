@@ -61,6 +61,34 @@ inline Transform move_transform(Transform t,double dx,double dy){
     auto m=move_layer(v,dx,dy);
     t.rect.x+=m.x-v.x;t.rect.y+=m.y-v.y;return t;
 }
+// Snap the visible (cropped) rectangle to matching canvas edges and center.
+struct SnapResult { Transform transform; int x{-1}, y{-1}; };
+inline SnapResult snap_move(Transform t,double dx,double dy,double thresholdX,double thresholdY){
+    SnapResult result{move_transform(t,dx,dy)};
+    const auto r=visible_rect(result.transform);
+    const double xs[]={r.x,r.x+r.w/2,r.x+r.w};
+    const double ys[]={r.y,r.y+r.h/2,r.y+r.h};
+    const double targets[]={0,.5,1};
+    auto nearest=[&](const double* points,double threshold,int& axis){
+        double best=threshold,offset=0;
+        if(!std::isfinite(threshold)||threshold<=0)return offset;
+        for(int i=0;i<3;++i){
+            const double delta=targets[i]-points[i];
+            if(std::abs(delta)<=best){best=std::abs(delta);offset=delta;axis=i;}
+        }
+        return offset;
+    };
+    const double sx=nearest(xs,thresholdX,result.x);
+    const double sy=nearest(ys,thresholdY,result.y);
+    result.transform.rect.x+=sx;result.transform.rect.y+=sy;
+    return result;
+}
+inline Transform align_transform(Transform t,int horizontal,int vertical){
+    const auto r=visible_rect(t);
+    if(horizontal>=0&&horizontal<=2)t.rect.x+=(1-r.w)*horizontal/2-r.x;
+    if(vertical>=0&&vertical<=2)t.rect.y+=(1-r.h)*vertical/2-r.y;
+    return t;
+}
 inline Transform crop_edges(Transform t,unsigned edges,double dx,double dy) {
     auto& c=t.crop;auto& r=t.rect;
     if(edges&Left)c.left=std::clamp(c.left+dx/r.w,0.0,std::max(0.0,.95-c.right));
