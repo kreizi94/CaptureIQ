@@ -18,12 +18,13 @@
 #include <mutex>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include "../src/layout_geometry.hpp"
 
 class VideoCanvas final : public QWidget {
     using Source = std::shared_ptr<obs_source_t>;
-    struct Layer { Source source; QString uuid; clipcore::Transform transform; };
+    struct Layer { Source source; QString uuid; clipcore::Transform transform; bool visible{true}; bool locked{}; };
     mutable std::mutex mutex_;
     std::vector<Layer> layers_;
     obs_display_t* display_{};
@@ -31,13 +32,16 @@ class VideoCanvas final : public QWidget {
     bool showing_{};
     int selected_{-1};
     bool dragging_{};
-    bool cropMode_{};
     unsigned dragEdges_{};
     bool dragCrop_{};
+    bool dragFree_{};
+    std::atomic_bool cropDragging_{false};
     QPointF dragStart_;
     clipcore::Transform dragOriginal_;
     std::function<void()> changed_;
     std::function<void(int)> selectionChanged_;
+    std::function<void(int,QPoint)> contextRequested_;
+    static constexpr double marginX=.018,marginY=.010125;
     static constexpr double ratio=9.0/16.0;
     static constexpr float canvasW=1080,canvasH=1920;
     static Source acquire(const QString& uuid) {
@@ -48,7 +52,7 @@ class VideoCanvas final : public QWidget {
         if(showing_==on)return;
         showing_=on;
         std::vector<Source> refs;
-        {std::lock_guard<std::mutex> lock(mutex_);for(const auto& l:layers_)refs.push_back(l.source);}
+        {std::lock_guard<std::mutex> lock(mutex_);for(const auto& l:layers_)if(l.visible)refs.push_back(l.source);}
         for(const auto& s:refs) {
             if(on)obs_source_inc_showing(s.get());
             else obs_source_dec_showing(s.get());
@@ -80,7 +84,7 @@ class VideoCanvas final : public QWidget {
             display_=nullptr;
         }
         setShowing(false);
-        dragging_=false;
+        dragging_=false;cropDragging_=false;
     }
     static void box(gs_effect_t* effect,float x,float y,float w,float h){
         gs_matrix_push();
@@ -92,11 +96,12 @@ class VideoCanvas final : public QWidget {
     static void draw(void* param,uint32_t cx,uint32_t cy) {
         auto* self=static_cast<VideoCanvas*>(param);
         std::vector<Layer> layers;int selected;bool cropMode;
-        {std::lock_guard<std::mutex> lock(self->mutex_);layers=self->layers_;selected=self->selected_;cropMode=self->cropMode_;}
+        {std::lock_guard<std::mutex> lock(self->mutex_);layers=self->layers_;selected=self->selected_;cropMode=self->cropDragging_.load();}
         auto view=clipcore::viewport(cx,cy,ratio);
         if(view.w<1||view.h<1)return;
         gs_viewport_push();gs_projection_push();gs_matrix_push();
         for(const auto& l:layers) {
+            if(!l.visible)continue;
             uint32_t w=obs_source_get_width(l.source.get()),h=obs_source_get_height(l.source.get());
             if(!w||!h)continue;
             const auto& r=l.transform.rect;
@@ -115,14 +120,19 @@ class VideoCanvas final : public QWidget {
             const float maxW=float(r.w*canvasW), maxH=float(r.h*canvasH);
             const float scale=std::min(maxW/w,maxH/h);
             gs_matrix_push();
-            gs_matrix_translate3f(float(r.x*canvasW)+(maxW-w*scale)/2,
-                                  float(r.y*canvasH)+(maxH-h*scale)/2,0);
-            gs_matrix_scale3f(scale,scale,1);
+            if(l.transform.stretch){
+                gs_matrix_translate3f(float(r.x*canvasW),float(r.y*canvasH),0);
+                gs_matrix_scale3f(maxW/w,maxH/h,1);
+            }else{
+                gs_matrix_translate3f(float(r.x*canvasW)+(maxW-w*scale)/2,
+                                      float(r.y*canvasH)+(maxH-h*scale)/2,0);
+                gs_matrix_scale3f(scale,scale,1);
+            }
             obs_source_video_render(l.source.get());
             gs_matrix_pop();
         }
         // Preview-only selection frame, in device pixels. No OBS scene changes.
-        if(selected>=0&&size_t(selected)<layers.size()){
+        if(selected>=0&&size_t(selected)<layers.size()&&layers[size_t(selected)].visible){
             auto r=clipcore::visible_rect(layers[size_t(selected)].transform);
             gs_set_viewport(int(view.x),int(view.y),int(view.w),int(view.h));
             gs_ortho(0,float(view.w),0,float(view.h),-100,100);
@@ -130,17 +140,20 @@ class VideoCanvas final : public QWidget {
             auto* effect=obs_get_base_effect(OBS_EFFECT_SOLID);
             if(effect){
                 struct vec4 color;
-                if(cropMode)vec4_set(&color,0.2f,0.95f,0.6f,1.0f);
+                if(layers[size_t(selected)].locked)vec4_set(&color,0.65f,0.65f,0.65f,1.0f);
+                else if(cropMode)vec4_set(&color,0.2f,0.95f,0.6f,1.0f);
                 else vec4_set(&color,0.25f,0.65f,1.0f,1.0f);
                 gs_effect_set_vec4(gs_effect_get_param_by_name(effect,"color"),&color);
-                float x=float(r.x*view.w),y=float(r.y*view.h),w=float(r.w*view.w),h=float(r.h*view.h);
-                float d=std::max(2.0f,float(view.w/200)),g=std::max(7.0f,float(view.w/55));
-                box(effect,x,y,w,d);box(effect,x,y+h-d,w,d);
-                box(effect,x,y,d,h);box(effect,x+w-d,y,d,h);
-                for(int iy=0;iy<=2;++iy)for(int ix=0;ix<=2;++ix){
-                    if(ix==1&&iy==1)continue;
-                    if(!cropMode&&(ix==1||iy==1))continue;
-                    box(effect,x+w*ix/2-g/2,y+h*iy/2-g/2,g,g);
+                const auto clipped=clipcore::intersection(r,{0,0,1,1});
+                float x=float(clipped.x*view.w),y=float(clipped.y*view.h),w=float(clipped.w*view.w),h=float(clipped.h*view.h);
+                float d=std::max(2.0f,float(view.w/200)),g=std::max(8.0f,float(view.w/45));
+                if(w>0&&h>0){
+                    box(effect,x,y,w,std::min(d,h));box(effect,x,y+std::max(0.f,h-d),w,std::min(d,h));
+                    box(effect,x,y,std::min(d,w),h);box(effect,x+std::max(0.f,w-d),y,std::min(d,w),h);
+                    if(!layers[size_t(selected)].locked)for(auto edges:clipcore::grips){
+                        auto p=clipcore::handle(r,edges,marginX,marginY);
+                        box(effect,float(p.x*view.w-g/2),float(p.y*view.h-g/2),g,g);
+                    }
                 }
             }
         }
@@ -183,54 +196,66 @@ protected:
         }
         return QWidget::eventFilter(o,e);
     }
-    static unsigned grip(clipcore::Rect r,double x,double y,double tw,double th,bool crop){
-        using namespace clipcore;
-        unsigned h=std::abs(x-r.x)<=tw?Left:std::abs(x-r.x-r.w)<=tw?Right:0;
-        unsigned v=std::abs(y-r.y)<=th?Top:std::abs(y-r.y-r.h)<=th?Bottom:0;
-        if(h&&v)return h|v;
-        if(crop&&h&&std::abs(y-r.y-r.h/2)<=th)return h;
-        if(crop&&v&&std::abs(x-r.x-r.w/2)<=tw)return v;
-        return 0;
-    }
     bool beginDrag(QMouseEvent* e){
-        if(e->button()!=Qt::LeftButton||!display_)return false;
+        if(!display_||(e->button()!=Qt::LeftButton&&e->button()!=Qt::RightButton))return false;
         const auto v=clipcore::viewport(width(),height());
         if(v.w<=0||v.h<=0)return false;
         double x=(e->position().x()-v.x)/v.w,y=(e->position().y()-v.y)/v.h;
-        int hit=-1,previous;
+        int hit=-1,previous;bool locked=false;
         unsigned edges=0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             previous=selected_;
-            if(selected_>=0&&size_t(selected_)<layers_.size()){
-                auto r=clipcore::visible_rect(layers_[size_t(selected_)].transform);
-                edges=grip(r,x,y,10/v.w,10/v.h,cropMode_);
-                if(edges||r.contains(x,y))hit=selected_;
+            if(e->button()==Qt::LeftButton&&selected_>=0&&size_t(selected_)<layers_.size()){
+                const auto& layer=layers_[size_t(selected_)];
+                if(layer.visible){
+                    auto r=clipcore::visible_rect(layer.transform);
+                    if(!layer.locked)edges=clipcore::pick_grip(r,x,y,10/v.w,10/v.h,marginX,marginY);
+                    if(edges||r.contains(x,y))hit=selected_;
+                }
             }
             if(hit<0)for(int i=int(layers_.size())-1;i>=0;--i)
-                if(clipcore::visible_rect(layers_[size_t(i)].transform).contains(x,y)){hit=i;break;}
+                if(layers_[size_t(i)].visible&&clipcore::visible_rect(layers_[size_t(i)].transform).contains(x,y)){hit=i;break;}
             selected_=hit;
-            if(hit>=0){dragOriginal_=layers_[size_t(hit)].transform;dragCrop_=cropMode_&&edges;}
+            if(hit>=0){dragOriginal_=layers_[size_t(hit)].transform;locked=layers_[size_t(hit)].locked;}
         }
         if(hit!=previous&&selectionChanged_)selectionChanged_(hit);
+        if(e->button()==Qt::RightButton){
+            if(hit>=0&&contextRequested_){
+                const auto pos=e->globalPosition().toPoint();
+                QTimer::singleShot(0,this,[this,hit,pos]{if(contextRequested_)contextRequested_(hit,pos);});
+            }
+            e->accept();return true;
+        }
         if(hit<0)return false;
-        dragEdges_=edges;
-        dragStart_=e->position();
-        dragging_=true;
-        e->accept();
-        return true;
+        if(!locked){
+            dragEdges_=edges;
+            dragStart_=e->position();
+            dragCrop_=edges&&(e->modifiers()&Qt::AltModifier);
+            dragFree_=edges&&(e->modifiers()&Qt::ShiftModifier);
+            dragging_=true;cropDragging_=dragCrop_;
+        }
+        e->accept();return true;
     }
     bool continueDrag(QMouseEvent* e){
         if(!dragging_)return false;
-        if(!(e->buttons()&Qt::LeftButton)){dragging_=false;if(changed_)changed_();return false;}
+        if(!(e->buttons()&Qt::LeftButton)){dragging_=false;cropDragging_=false;if(changed_)changed_();return false;}
         const auto v=clipcore::viewport(width(),height());
         if(v.w<=0||v.h<=0)return false;
         const auto delta=e->position()-dragStart_;
         const double dx=delta.x()/v.w,dy=delta.y()/v.h;
+        double cropDx=dx,cropDy=dy;
+        if(dragCrop_){
+            const auto r=clipcore::visible_rect(dragOriginal_);
+            if(dragEdges_&clipcore::Left)cropDx+=std::max(0.0,-r.x);
+            if(dragEdges_&clipcore::Right)cropDx+=std::min(0.0,1-r.x-r.w);
+            if(dragEdges_&clipcore::Top)cropDy+=std::max(0.0,-r.y);
+            if(dragEdges_&clipcore::Bottom)cropDy+=std::min(0.0,1-r.y-r.h);
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         if(selected_>=0&&size_t(selected_)<layers_.size()){
-            auto t=dragEdges_?(dragCrop_?clipcore::crop_edges(dragOriginal_,dragEdges_,dx,dy):
-                clipcore::resize_corner(dragOriginal_,dragEdges_,dx,dy)):
+            auto t=dragEdges_?(dragCrop_?clipcore::crop_edges(dragOriginal_,dragEdges_,cropDx,cropDy):
+                clipcore::resize_grip(dragOriginal_,dragEdges_,dx,dy,dragFree_)):
                 clipcore::move_transform(dragOriginal_,dx,dy);
             layers_[size_t(selected_)].transform=t;
         }
@@ -238,7 +263,7 @@ protected:
     }
     bool endDrag(QMouseEvent* e){
         if(e->button()!=Qt::LeftButton||!dragging_)return false;
-        dragging_=false;
+        dragging_=false;cropDragging_=false;
         if(changed_)changed_();
         e->accept();return true;
     }
@@ -273,9 +298,25 @@ public:
     void setPreview(bool on){enabled_=on;if(on)createDisplay();else destroyDisplay();}
     void shutdown(){enabled_=false;destroyDisplay();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();}
     void setSelectionHandler(std::function<void(int)> f){selectionChanged_=std::move(f);}
-    void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;}
+    void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;cropDragging_=false;}
     void setChangedHandler(std::function<void()> f){changed_=std::move(f);}
-    void setCropMode(bool on){std::lock_guard<std::mutex> lock(mutex_);cropMode_=on;dragging_=false;}
+    void setContextHandler(std::function<void(int,QPoint)> f){contextRequested_=std::move(f);}
+    bool layerVisible(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].visible;}
+    bool layerLocked(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].locked;}
+    void setLayerLocked(int i,bool locked){std::lock_guard<std::mutex> lock(mutex_);if(i>=0&&size_t(i)<layers_.size())layers_[size_t(i)].locked=locked;dragging_=false;cropDragging_=false;}
+    void setLayerVisible(int i,bool visible){
+        Source source;
+        {std::lock_guard<std::mutex> lock(mutex_);
+         if(i<0||size_t(i)>=layers_.size()||layers_[size_t(i)].visible==visible)return;
+         auto& l=layers_[size_t(i)];l.visible=visible;source=l.source;}
+        if(showing_){if(visible)obs_source_inc_showing(source.get());else obs_source_dec_showing(source.get());}
+    }
+    double sourceAspect(int i)const{
+        Source source;
+        {std::lock_guard<std::mutex> lock(mutex_);if(i<0||size_t(i)>=layers_.size())return 16.0/9.0;source=layers_[size_t(i)].source;}
+        const auto w=obs_source_get_width(source.get()),h=obs_source_get_height(source.get());
+        return w&&h?double(w)/h:16.0/9.0;
+    }
     clipcore::Transform transform(int i) const {
         std::lock_guard<std::mutex> lock(mutex_);
         return i>=0&&size_t(i)<layers_.size()?layers_[size_t(i)].transform:clipcore::Transform{};
@@ -302,19 +343,19 @@ public:
         return true;
     }
     void remove(int i){
-        Source old;
+        Source old;bool wasVisible=false;
         {std::lock_guard<std::mutex> lock(mutex_);
          if(i<0||static_cast<size_t>(i)>=layers_.size())return;
-         old=layers_[static_cast<size_t>(i)].source;
+         old=layers_[static_cast<size_t>(i)].source;wasVisible=layers_[static_cast<size_t>(i)].visible;
          layers_.erase(layers_.begin()+i);}
-        if(showing_)obs_source_dec_showing(old.get());
+        if(showing_&&wasVisible)obs_source_dec_showing(old.get());
         select(-1);
     }
     bool moveLayer(int from,int to){
         std::lock_guard<std::mutex> lock(mutex_);
         if(from<0||to<0||static_cast<size_t>(from)>=layers_.size()||static_cast<size_t>(to)>=layers_.size())return false;
         std::swap(layers_[static_cast<size_t>(from)],layers_[static_cast<size_t>(to)]);
-        selected_=to;dragging_=false;return true;
+        selected_=to;dragging_=false;cropDragging_=false;return true;
     }
     void clear(){
         while(count()>0)remove(count()-1);
