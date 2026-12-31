@@ -2,7 +2,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 namespace clipcore {
+// All portrait resolutions are exact 9:16 with even dimensions for encoding.
+struct CanvasSize { int width{1080},height{1920}; };
+inline CanvasSize portrait_resolution(uint32_t w,uint32_t h){
+    if(!w||!h)return {};
+    const auto shorter=std::min(w,h);
+    const int units=static_cast<int>(std::clamp(std::lround(double(shorter)/18.0),10L,240L));
+    return {18*units,32*units};
+}
+inline bool valid_canvas_size(CanvasSize s){
+    return s.width>=180&&s.width<=4320&&s.width%18==0&&s.height==s.width/18*32;
+}
 struct Rect {
     double x{},y{},w{},h{};
     bool contains(double px,double py) const {
@@ -60,6 +72,10 @@ inline Transform move_transform(Transform t,double dx,double dy){
     auto v=visible_rect(t);
     auto m=move_layer(v,dx,dy);
     t.rect.x+=m.x-v.x;t.rect.y+=m.y-v.y;return t;
+}
+inline Transform nudge_transform(Transform t,int dx,int dy,CanvasSize size){
+    if(!valid_canvas_size(size))return t;
+    return move_transform(t,double(dx)/size.width,double(dy)/size.height);
 }
 // Snap the visible (cropped) rectangle to matching canvas edges and center.
 struct SnapResult { Transform transform; int x{-1}, y{-1}; };
@@ -135,17 +151,17 @@ inline Transform resize_grip(Transform t,unsigned edges,double dx,double dy,bool
     const bool horizontal=edges&(Left|Right),vertical=edges&(Top|Bottom);
     double ax=(edges&Left)?v.x+v.w:(edges&Right)?v.x:v.x+v.w/2;
     double ay=(edges&Top)?v.y+v.h:(edges&Bottom)?v.y:v.y+v.h/2;
-    double vx=horizontal?((edges&Left)?-v.w:v.w)*1080:0;
-    double vy=vertical?((edges&Top)?-v.h:v.h)*1920:0;
+    double vx=horizontal?((edges&Left)?-v.w:v.w)*9:0;
+    double vy=vertical?((edges&Top)?-v.h:v.h)*16:0;
     double denom=vx*vx+vy*vy;
     if(denom<=0)return t;
     if(!free){
-        double f=1+(dx*1080*vx+dy*1920*vy)/denom;
+        double f=1+(dx*9*vx+dy*16*vy)/denom;
         return scale_transform(t,std::max(.001,f),ax,ay);
     }
     auto& r=t.rect;
-    const double fx=horizontal?std::clamp(1+dx*1080/vx,.03/r.w,8.0/r.w):1;
-    const double fy=vertical?std::clamp(1+dy*1920/vy,.01/r.h,8.0/r.h):1;
+    const double fx=horizontal?std::clamp(1+dx*9/vx,.03/r.w,8.0/r.w):1;
+    const double fy=vertical?std::clamp(1+dy*16/vy,.01/r.h,8.0/r.h):1;
     r={ax+(r.x-ax)*fx,ay+(r.y-ay)*fy,r.w*fx,r.h*fy};t.stretch=true;
     return t;
 }
