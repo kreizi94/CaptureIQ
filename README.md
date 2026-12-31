@@ -1,8 +1,8 @@
-# CaptureIQ — Entwicklungsstand 0.7.2-dev
+# CaptureIQ — Entwicklungsstand 0.7.3-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
-Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau, acht sichtbare Maus-Griffe, Zuschnitt per Option, freie Skalierung per Shift, lokales Quellen-Kontextmenü, Einrasten mit Hilfslinien, Tastatursteuerung und direkte Sichtbarkeitsschalter und Speicherung je OBS-Szenensammlung. **Es findet noch keine separate Aufnahme, Analyse oder Clip-Produktion statt.** Der neue native Build und Laufzeittest sind offen.
+Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau im Qt-Dock, automatisch aus den OBS-Aufnahme-/Basis-Einstellungen übernommene oder manuell gewählte 9:16-Leinwandauflösung, acht sichtbare Maus-Griffe, Zuschnitt per Option, freie Skalierung per Shift, lokales Quellen-Kontextmenü, Einrasten mit Hilfslinien, Tastatursteuerung und direkte Sichtbarkeitsschalter und Speicherung je OBS-Szenensammlung. **Es findet noch keine separate Aufnahme, Analyse oder Clip-Produktion statt.** Der neue native Build und Laufzeittest sind offen.
 
 ## Entwicklung
 - [Native Bedienung und Abnahme](native/README.md)
@@ -21,7 +21,7 @@ Der Metadatenkern prüft Pufferabdeckung ohne echte Medien, die Quellenauswahl n
 macOS-Installation per `.pkg` aus GitHub Releases. Noch nicht notarisiert. Siehe native/README.md.
 
 ## Update-Hinweis
-Der Dock zeigt nur bei einem neueren veröffentlichten Build „Update verfügbar, jetzt aktualisieren“ an. Der PKG-Download öffnet sich direkt im Browser; bei einem öffentlichen Repository ist keine GitHub-Anmeldung erforderlich. OBS vor der Installation vollständig beenden. Die Vorschau wird beim Wechsel auf einen anderen Dock-Tab ausgesetzt und beim Zurückwechseln nur dann fortgesetzt, wenn sie vorher aktiv war.
+Der Dock zeigt nur bei einem neueren veröffentlichten Build „Update verfügbar, jetzt aktualisieren“ an. Der PKG-Download öffnet sich direkt im Browser; bei einem öffentlichen Repository ist keine GitHub-Anmeldung erforderlich. OBS vor der Installation vollständig beenden. Die unabhängige Vorschau nutzt eine begrenzte 540 × 960 GPU-Textur (max. 25 Bilder/s) und wird als Qt-Bild dargestellt, damit kein separates natives Fenster über andere Docks geraten kann. Die Zielauflösung betrifft die Layout-Geometrie, noch keine separate Aufnahmedatei. Die Vorschau wird beim Wechsel auf einen anderen Dock-Tab ausgesetzt und beim Zurückwechseln nur dann fortgesetzt, wenn sie vorher aktiv war.
 
 Die Versionsprüfung nutzt die GitHub-Releases-API dieses Repositorys. Sie berücksichtigt veröffentlichte Test-Builds mit passendem macOS-arm64-Installer und benötigt weder ein getrenntes Versionsrepository noch einen Zugriffstoken.
 
