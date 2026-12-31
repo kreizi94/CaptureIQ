@@ -106,7 +106,7 @@ jobs:
         with:
           name: CaptureIQ-macOS-installer
           path: release
-      - name: Publish direct installer to private repository
+      - name: Publish direct installer to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -118,39 +118,10 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" "release/$asset" \
               --target "$GITHUB_SHA" --prerelease \
-              --title "CaptureIQ Shorts 0.6.2-dev (Build $BUILD_NUMBER)" \
-              --notes "Private Testversion für macOS Apple Silicon. OBS vollständig beenden, PKG doppelklicken und für den aktuellen Benutzer installieren. Noch nicht Developer-ID-signiert oder notarisiert."
+              --title "CaptureIQ Shorts 0.6.3-dev (Build $BUILD_NUMBER)" \
+              --notes "Experimentelle Testversion für macOS Apple Silicon. OBS vollständig beenden, PKG doppelklicken und für den aktuellen Benutzer installieren. Noch nicht Developer-ID-signiert oder notarisiert."
           elif ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
             gh release upload "$tag" "release/$asset"
           fi
           printf '[Direkter Installer](https://github.com/%s/releases/download/%s/CaptureIQ-Shorts-macOS-arm64.pkg)\n' "$GH_REPO" "$tag" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish public version metadata only
-        env:
-          GH_TOKEN: ${{ secrets.CAPTUREIQ_UPDATE_FEED_TOKEN }}
-          GH_REPO: kreizi94/CaptureIQ-Updates
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::warning::Public update feed not configured (CAPTUREIQ_UPDATE_FEED_TOKEN); private installer is available."
-            exit 0
-          fi
-          path="repos/$GH_REPO/contents/latest.json"
-          # Do not advertise an older workflow run if an old build is retried.
-          if current="$(gh api "$path" 2>/dev/null)"; then
-            sha="$(jq -r '.sha' <<< "$current")"
-            previous="$(jq -r '.content' <<< "$current" | base64 -d)"
-            if jq -e --argjson build "$BUILD_NUMBER" --argjson attempt "$BUILD_ATTEMPT" \
-              '.build > $build or (.build == $build and .attempt >= $attempt)' <<< "$previous" >/dev/null; then
-              echo "Feed already points at this build or a newer one."
-              exit 0
-            fi
-          else
-            sha=""
-          fi
-          metadata="$(jq -nc --arg version "0.6.2-dev" --argjson build "$BUILD_NUMBER" --argjson attempt "$BUILD_ATTEMPT" '{version:$version,build:$build,attempt:$attempt}')"
-          encoded="$(printf '%s\n' "$metadata" | base64 -w0)"
-          fields=(-f "message=Publish version metadata" -f "content=$encoded" -f "branch=main")
-          if [[ -n "$sha" ]]; then fields+=(-f "sha=$sha"); fi
-          gh api --method PUT "$path" "${fields[@]}" --silent
