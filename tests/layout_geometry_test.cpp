@@ -78,5 +78,19 @@ int main() {
     assert(aligned.crop.left==c.crop.left&&aligned.rect.w==c.rect.w);
     auto hAligned=align_transform(c,1,-1);
     assert(std::abs(visible_rect(hAligned).x+cv.w/2-.5)<1e-8&&hAligned.rect.y==c.rect.y);
+    const auto hd=portrait_resolution(1920,1080);
+    const auto qhd=portrait_resolution(2560,1440);
+    const auto uhd=portrait_resolution(3840,2160);
+    assert(hd.width==1080&&hd.height==1920);
+    assert(qhd.width==1440&&qhd.height==2560);
+    assert(uhd.width==2160&&uhd.height==3840);
+    assert(portrait_resolution(1440,2560).width==1440);
+    assert(portrait_resolution(0,0).width==1080);
+    const auto odd=portrait_resolution(1366,767);
+    assert(valid_canvas_size(odd)&&odd.width%2==0&&odd.height%2==0);
+    assert(!valid_canvas_size({1440,1920}));
+    auto n=nudge_transform(t,1,-10,qhd);
+    assert(std::abs((n.rect.x-t.rect.x)*qhd.width-1)<1e-8);
+    assert(std::abs((n.rect.y-t.rect.y)*qhd.height+10)<1e-8);
     std::cout<<"Layout geometry tests passed\n";
 }
