@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>CaptureIQ Shorts</title>
+  <options customize="never" allow-external-scripts="false" hostArchitectures="arm64"/>
+  <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+  <choices-outline><line choice="captureiq"/></choices-outline>
+  <choice id="captureiq" title="CaptureIQ Shorts" visible="false">
+    <pkg-ref id="org.captureiq.shorts.pkg"/>
+  </choice>
+  <pkg-ref id="org.captureiq.shorts.pkg" version="0.6.1">CaptureIQ-component.pkg</pkg-ref>
+  <pkg-ref id="org.captureiq.shorts.pkg">
+    <must-close><app id="com.obsproject.obs-studio"/></must-close>
+  </pkg-ref>
+</installer-gui-script>

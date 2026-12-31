@@ -1,4 +1,4 @@
-# CaptureIQ Shorts — 0.6-dev
+# CaptureIQ Shorts — 0.6.1-dev
 
 Experimenteller OBS-Dock-Adapter für Apple Silicon (OBS 33.1.0; Testinstallation 33.1.0-beta1), Windows x64 folgt. Der alte Bundle- und Dock-Schlüssel bleibt zur Aktualisierung erhalten.
 
@@ -23,11 +23,7 @@ GitHub Actions → **Native macOS dock (experimental)** → Run workflow (main),
 6. Zwischen zwei Szenensammlungen wechseln und jede Anordnung getrennt prüfen. Quelle umbenennen, löschen und erneut anlegen; keine falsche Identität übernehmen.
 7. Keine zusätzliche Aufnahme oder Änderungen bestehender OBS-Szenen. Erst danach die separate Medienaufnahme implementieren.
 
-SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.6-dev stehen aus.
+SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.6.1-dev stehen aus.
 
-## Grafischer Entwickler-Updater (0.6-dev)
-Nur für die eigenen, privaten macOS-ARM64-Builds. Der Download bleibt vorerst manuell über GitHub Actions. Das private Repository benötigt keine zusätzlichen Zugangsdaten im Plugin.
-
-Erstinstallation bzw. Update von älteren Ständen: scripts/CaptureIQ-Update.applescript aus diesem Repository herunterladen, mit Script Editor öffnen und auf Ausführen (▶) klicken. Ab 0.6-dev: im CaptureIQ-Dock **Updates → Update-ZIP installieren**. ZIP und exakt dazugehörige SHA-256 aus der Workflow-Zusammenfassung auswählen/einfügen. Äußeres Actions-Archiv und innere Plugin-ZIP haben unterschiedliche Prüfsummen. Eine ad-hoc-Signatur ist keine Identitäts- oder Malware-Prüfung; nur eigene, vertrauenswürdige Builds verwenden. Standardinstallation behält Quarantäne bei. Ausschließlich nach ausdrücklicher Auswahl des privaten Testmodus wird sie am verifizierten Bundle entfernt; globale macOS-Schutzfunktionen bleiben unverändert.
-
-Der Helfer wartet auf normales OBS-Ende, ersetzt nur den bisherigen CaptureIQ-Bundle-Pfad und legt die vorige Version außerhalb des Plugin-Ordners unter CaptureIQ-backups ab. Er ändert keine Szenensammlungen und beendet OBS nicht selbst. Keine Installation mit Administratorrechten. Bei Erfolg OBS wieder öffnen. Automatisches Herunterladen und Windows-Updater sowie Developer-ID-Signierung/Notarisierung sind noch nicht implementiert.
+## Normaler macOS-Installer
+Der Installer nutzt ausschließlich die aktuelle Benutzer-Domain und den bisherigen CaptureIQ-Bundle-Pfad. Er enthält keine Installationsskripte, deklariert OBS als zu schließende Anwendung und ersetzt das Plugin-Bundle, nicht die OBS-Szenensammlungen. Die CI prüft die tatsächliche Installation im Home-Verzeichnis des macOS-Runners. Die PKG ist eine private, nicht notarisiert signierte Testversion; macOS kann eine einmalige manuelle Sicherheitsfreigabe pro Paket anfordern. Für die spätere öffentliche Distribution sind Developer-ID- und Installer-Signierung sowie Notarisierung weiterhin offen. Die frühere manuelle Skriptlösung wird nicht mehr mitgeliefert. Releases bleiben im privaten Repository.

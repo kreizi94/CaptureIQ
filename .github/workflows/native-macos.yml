@@ -1,6 +1,11 @@
 name: Native macOS dock (experimental)
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/**'
+      - 'scripts/package-macos.sh'
 permissions:
   contents: read
 jobs:
@@ -49,39 +54,53 @@ jobs:
       - name: Compile dock only
         working-directory: obs-upstream
         run: cmake --build build_macos --config Release --target captureiq-dock --parallel 3
-      - name: Check and compile graphical developer updater
-        run: |
-          bash -n scripts/install-dev.sh
-          python3 scripts/generate-updater.py --check
-          osacompile -o "$RUNNER_TEMP/CaptureIQ-Update.scpt" scripts/CaptureIQ-Update.applescript
-      - name: Inspect and archive test bundle
+      - name: Build native macOS installer
         shell: bash
         run: |
           set -euo pipefail
           bundle="$(find obs-upstream/build_macos -type d -name 'captureiq-dock.plugin' -print -quit)"
           test -n "$bundle"
           binary="$bundle/Contents/MacOS/captureiq-dock"
-          test -f "$binary"
           file "$binary"
           lipo "$binary" -verify_arch arm64
           otool -L "$binary"
-          mkdir -p "$bundle/Contents/Resources"
-          cp scripts/CaptureIQ-Update.applescript "$bundle/Contents/Resources/"
-          codesign --force --sign - --timestamp=none "$bundle"
           codesign --verify --deep --strict "$bundle"
-          mkdir -p artifact
-          ditto -c -k --keepParent "$bundle" artifact/CaptureIQ-macOS-arm64-dev.zip
-          printf '### SHA-256 der inneren Plugin-ZIP\n\n' >> "$GITHUB_STEP_SUMMARY"
-          shasum -a 256 artifact/CaptureIQ-macOS-arm64-dev.zip >> "$GITHUB_STEP_SUMMARY"
+          bash -n scripts/package-macos.sh
+          bash scripts/package-macos.sh "$bundle" artifact
+      - name: Test installation in runner's home
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer -pkg artifact/CaptureIQ-Shorts-macOS-arm64.pkg -target CurrentUserHomeDirectory
+          installed="$HOME/Library/Application Support/obs-studio/plugins/captureiq-dock.plugin"
+          test -f "$installed/Contents/MacOS/captureiq-dock"
+          codesign --verify --deep --strict "$installed"
+          shasum -a 256 artifact/CaptureIQ-Shorts-macOS-arm64.pkg
       - uses: actions/upload-artifact@v4
-        id: upload
         with:
-          name: CaptureIQ-macOS-arm64-dev
-          path: artifact/CaptureIQ-macOS-arm64-dev.zip
+          name: CaptureIQ-macOS-installer
+          path: artifact/CaptureIQ-Shorts-macOS-arm64.pkg
           retention-days: 7
           if-no-files-found: error
-      - name: Display outer artifact checksum
+  publish:
+    needs: dock
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CaptureIQ-macOS-installer
+          path: release
+      - name: Publish direct installer to private repository
         env:
-          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          printf '\n### SHA-256 des äußeren Actions-Archivs\n\n`%s`\n' "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          tag="macos-dev-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" release/CaptureIQ-Shorts-macOS-arm64.pkg \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "CaptureIQ Shorts 0.6.1-dev (Build $GITHUB_RUN_NUMBER)" \
+            --notes "Private Testversion für macOS Apple Silicon. OBS vollständig beenden, PKG doppelklicken und für den aktuellen Benutzer installieren. Noch nicht Developer-ID-signiert oder notarisiert."
+          printf '[Direkter Installer](https://github.com/%s/releases/download/%s/CaptureIQ-Shorts-macOS-arm64.pkg)\n' "$GH_REPO" "$tag" >> "$GITHUB_STEP_SUMMARY"
