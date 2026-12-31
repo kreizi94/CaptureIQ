@@ -25,6 +25,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
 #include <QNetworkReply>
+#include <QRegularExpression>
 #ifndef CAPTUREIQ_BUILD
 #define CAPTUREIQ_BUILD 0
 #endif
@@ -32,7 +33,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.6.2-dev"
+#define CAPTUREIQ_VERSION "0.6.3-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -107,7 +108,9 @@ class ShortsDock final : public QWidget {
     void checkForUpdate() {
         if(updateInFlight_)return;
         updateInFlight_=true;
-        QNetworkRequest request(QUrl("https://raw.githubusercontent.com/kreizi94/CaptureIQ-Updates/main/latest.json"));
+        QNetworkRequest request(QUrl("https://api.github.com/repos/kreizi94/CaptureIQ/releases?per_page=30"));
+        request.setRawHeader("Accept","application/vnd.github+json");
+        request.setRawHeader("User-Agent","CaptureIQ-Shorts");
         request.setTransferTimeout(10000);
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,QNetworkRequest::AlwaysNetwork);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
@@ -115,19 +118,40 @@ class ShortsDock final : public QWidget {
         connect(reply,&QNetworkReply::finished,this,[this,reply]{
             updateInFlight_=false;
             const auto body=reply->readAll();
-            if(reply->error()==QNetworkReply::NoError && body.size()<=4096){
+            if(reply->error()==QNetworkReply::NoError && body.size()<=2*1024*1024){
                 QJsonParseError error{};
                 const auto doc=QJsonDocument::fromJson(body,&error);
-                if(error.error==QJsonParseError::NoError && doc.isObject()){
-                    const auto obj=doc.object();
-                    const int build=obj.value("build").toInt(-1);
-                    const int attempt=obj.value("attempt").toInt(-1);
-                    if(build>0 && attempt>0){
-                        const bool newer=build>CAPTUREIQ_BUILD ||
-                            (build==CAPTUREIQ_BUILD && attempt>CAPTUREIQ_BUILD_ATTEMPT);
-                        updateTag_=newer?QStringLiteral("macos-dev-%1-%2").arg(build).arg(attempt):QString{};
-                        updateLink_->setVisible(newer);
+                if(error.error==QJsonParseError::NoError && doc.isArray()){
+                    static const QRegularExpression tagPattern(QStringLiteral("^macos-dev-([1-9][0-9]*)-([1-9][0-9]*)$"));
+                    int bestBuild=CAPTUREIQ_BUILD, bestAttempt=CAPTUREIQ_BUILD_ATTEMPT;
+                    QString bestTag;
+                    // GitHub's latest endpoint excludes prereleases; inspect the
+                    // release list and select the newest compatible published PKG.
+                    for(const auto& item:doc.array()){
+                        const auto release=item.toObject();
+                        if(release.value("draft").toBool())continue;
+                        const auto tag=release.value("tag_name").toString();
+                        const auto match=tagPattern.match(tag);
+                        if(!match.hasMatch())continue;
+                        bool buildOk=false,attemptOk=false;
+                        const int build=match.captured(1).toInt(&buildOk);
+                        const int attempt=match.captured(2).toInt(&attemptOk);
+                        if(!buildOk||!attemptOk||build<bestBuild||
+                           (build==bestBuild&&attempt<=bestAttempt))continue;
+                        bool hasInstaller=false;
+                        for(const auto& item:release.value("assets").toArray()){
+                            const auto asset=item.toObject();
+                            if(asset.value("name").toString()==QStringLiteral("CaptureIQ-Shorts-macOS-arm64.pkg") &&
+                               asset.value("state").toString()==QStringLiteral("uploaded") &&
+                               asset.value("size").toDouble()>0){
+                                hasInstaller=true;break;
+                            }
+                        }
+                        if(!hasInstaller)continue;
+                        bestBuild=build;bestAttempt=attempt;bestTag=tag;
                     }
+                    updateTag_=bestTag;
+                    updateLink_->setVisible(!updateTag_.isEmpty());
                 }
             }
             reply->deleteLater();
