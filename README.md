@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.7.0-dev
+# CaptureIQ — Entwicklungsstand 0.7.1-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -24,3 +24,5 @@ macOS-Installation per `.pkg` aus GitHub Releases. Noch nicht notarisiert. Siehe
 Der Dock zeigt nur bei einem neueren veröffentlichten Build „Update verfügbar, jetzt aktualisieren“ an. Der PKG-Download öffnet sich direkt im Browser; bei einem öffentlichen Repository ist keine GitHub-Anmeldung erforderlich. OBS vor der Installation vollständig beenden. Die Vorschau wird beim Wechsel auf einen anderen Dock-Tab ausgesetzt und beim Zurückwechseln nur dann fortgesetzt, wenn sie vorher aktiv war.
 
 Die Versionsprüfung nutzt die GitHub-Releases-API dieses Repositorys. Sie berücksichtigt veröffentlichte Test-Builds mit passendem macOS-arm64-Installer und benötigt weder ein getrenntes Versionsrepository noch einen Zugriffstoken.
+
+Die Update-Abfrage verwendet im Hintergrund libcurl mit regulärer TLS-Zertifikatsprüfung (kein Qt-TLS-Plugin erforderlich). Fehler werden im OBS-Log protokolliert. Über einen Rechtsklick auf das Format-Label lässt sich die Prüfung manuell starten. Der Plugin-Manager erhält Name und Versionsnummer aus dem mitinstallierten Manifest; `src/version.txt` ist die gemeinsame Quelle für Build, PKG und Manifest.
