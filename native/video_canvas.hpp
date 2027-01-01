@@ -27,15 +27,18 @@
 #include "../src/layout_geometry.hpp"
 #include "../src/layer_order.hpp"
 #include "../src/preview_timing.hpp"
+#include "../src/performance.hpp"
 
 class VideoCanvas final : public QWidget {
 public:
     using Source = std::shared_ptr<obs_source_t>;
     struct Layer { Source source; QString uuid; clipcore::Transform transform; bool visible{true}; bool locked{}; };
     struct Snapshot { std::vector<Layer> layers; clipcore::CanvasSize size; };
+    using SnapshotPtr=std::shared_ptr<const Snapshot>;
 private:
     mutable std::mutex mutex_;
     std::vector<Layer> layers_;
+    clipcore::SnapshotCache<Snapshot> snapshotCache_;
     // Never attach a native swapchain to the dock: Qt composites a bounded
     // preview image like any other widget, including while docking/tabbing.
     clipcore::CanvasSize canvasSize_{};
@@ -169,16 +172,16 @@ private:
         }
     }
     static void draw(VideoCanvas* self,uint32_t cx,uint32_t cy){
-        drawSnapshot(self->snapshot(),cx,cy);
+        const auto snapshot=self->snapshot();
+        drawSnapshot(*snapshot,snapshot->size,cx,cy);
     }
 public:
-    Snapshot snapshot() const {
+    SnapshotPtr snapshot() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return {layers_,canvasSize_};
+        return snapshotCache_.get([this]{return Snapshot{layers_,canvasSize_};});
     }
-    static void drawSnapshot(const Snapshot& snapshot,uint32_t cx,uint32_t cy){
+    static void drawSnapshot(const Snapshot& snapshot,clipcore::CanvasSize size,uint32_t cx,uint32_t cy){
         const auto& layers=snapshot.layers;
-        const auto size=snapshot.size;
         const float canvasW=float(size.width),canvasH=float(size.height);
         auto view=clipcore::viewport(cx,cy,ratio);
         if(view.w<1||view.h<1)return;
@@ -346,7 +349,7 @@ protected:
                 const auto snapped=clipcore::snap_move(dragOriginal_,dx,dy,bypass?0:std::min(.05,8/v.w),bypass?0:std::min(.05,8/v.h));
                 t=snapped.transform;snapX_=snapped.x;snapY_=snapped.y;
             }
-            if(clipcore::valid_transform(t))layers_[size_t(selected_)].transform=t;
+            if(clipcore::valid_transform(t)){layers_[size_t(selected_)].transform=t;snapshotCache_.invalidate();}
         }
         update();e->accept();return true;
     }
@@ -373,7 +376,7 @@ protected:
                 auto& l=layers_[size_t(selected_)];
                 if(l.visible&&!l.locked){
                     auto t=clipcore::nudge_transform(l.transform,dx,dy,canvasSize_);
-                    if(clipcore::valid_transform(t)){l.transform=t;moved=true;}
+                    if(clipcore::valid_transform(t)){l.transform=t;snapshotCache_.invalidate();moved=true;}
                 }
             }
         }
@@ -393,13 +396,13 @@ public:
     }
     ~VideoCanvas() override{shutdown();}
     void setPreview(bool on){enabled_=on;if(on)startRendering();else stopRendering();}
-    void shutdown(){enabled_=false;stopRendering();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();}
+    void shutdown(){enabled_=false;stopRendering();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();snapshotCache_.invalidate();}
     clipcore::CanvasSize canvasSize() const{
         std::lock_guard<std::mutex> lock(mutex_);return canvasSize_;
     }
     void setCanvasSize(clipcore::CanvasSize size){
         if(!clipcore::valid_canvas_size(size))return;
-        std::lock_guard<std::mutex> lock(mutex_);canvasSize_=size;
+        std::lock_guard<std::mutex> lock(mutex_);if(canvasSize_.width!=size.width||canvasSize_.height!=size.height){canvasSize_=size;snapshotCache_.invalidate();}
     }
     void setSelectionHandler(std::function<void(int)> f){selectionChanged_=std::move(f);}
     void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;cropDragging_=false;clearGuides();update();}
@@ -407,12 +410,12 @@ public:
     void setContextHandler(std::function<void(int,QPoint)> f){contextRequested_=std::move(f);}
     bool layerVisible(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].visible;}
     bool layerLocked(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].locked;}
-    void setLayerLocked(int i,bool locked){std::lock_guard<std::mutex> lock(mutex_);if(i>=0&&size_t(i)<layers_.size())layers_[size_t(i)].locked=locked;dragging_=false;cropDragging_=false;clearGuides();}
+    void setLayerLocked(int i,bool locked){std::lock_guard<std::mutex> lock(mutex_);if(i>=0&&size_t(i)<layers_.size()){layers_[size_t(i)].locked=locked;snapshotCache_.invalidate();}dragging_=false;cropDragging_=false;clearGuides();}
     void setLayerVisible(int i,bool visible){
         Source source;
         {std::lock_guard<std::mutex> lock(mutex_);
          if(i<0||size_t(i)>=layers_.size()||layers_[size_t(i)].visible==visible)return;
-         auto& l=layers_[size_t(i)];l.visible=visible;source=l.source;}
+         auto& l=layers_[size_t(i)];l.visible=visible;source=l.source;snapshotCache_.invalidate();}
         if(showing_){if(visible)obs_source_inc_showing(source.get());else obs_source_dec_showing(source.get());}
     }
     double sourceAspect(int i)const{
@@ -428,12 +431,12 @@ public:
     void setTransform(int i,const clipcore::Transform& t){
         if(!clipcore::valid_transform(t))return;
         std::lock_guard<std::mutex> lock(mutex_);
-        if(i>=0&&size_t(i)<layers_.size())layers_[size_t(i)].transform=t;
+        if(i>=0&&size_t(i)<layers_.size()){layers_[size_t(i)].transform=t;snapshotCache_.invalidate();}
     }
     void resetCrop(){
         {std::lock_guard<std::mutex> lock(mutex_);
          if(selected_<0||size_t(selected_)>=layers_.size())return;
-         layers_[size_t(selected_)].transform.crop={};}
+         layers_[size_t(selected_)].transform.crop={};snapshotCache_.invalidate();}
         if(changed_)changed_();
     }
     bool add(const QString& uuid){
@@ -442,7 +445,7 @@ public:
         {std::lock_guard<std::mutex> lock(mutex_);
          if(std::any_of(layers_.begin(),layers_.end(),[&](const Layer& l){return l.uuid==uuid;}))return false;
          auto r=clipcore::initial_layer(h?double(w)/h:16.0/9.0,layers_.size());
-         layers_.push_back({s,uuid,{r,{}}});}
+         layers_.push_back({s,uuid,{r,{}}});snapshotCache_.invalidate();}
         if(showing_)obs_source_inc_showing(s.get());
         return true;
     }
@@ -451,19 +454,20 @@ public:
         {std::lock_guard<std::mutex> lock(mutex_);
          if(i<0||static_cast<size_t>(i)>=layers_.size())return;
          old=layers_[static_cast<size_t>(i)].source;wasVisible=layers_[static_cast<size_t>(i)].visible;
-         layers_.erase(layers_.begin()+i);}
+         layers_.erase(layers_.begin()+i);snapshotCache_.invalidate();}
         if(showing_&&wasVisible)obs_source_dec_showing(old.get());
         select(-1);
     }
     bool moveLayer(int from,int to){
         std::lock_guard<std::mutex> lock(mutex_);
         if(from<0||to<0||static_cast<size_t>(from)>=layers_.size()||static_cast<size_t>(to)>=layers_.size())return false;
-        std::swap(layers_[static_cast<size_t>(from)],layers_[static_cast<size_t>(to)]);
+        std::swap(layers_[static_cast<size_t>(from)],layers_[static_cast<size_t>(to)]);snapshotCache_.invalidate();
         selected_=to;dragging_=false;cropDragging_=false;clearGuides();return true;
     }
     bool reorder(const std::vector<QString>& backToFront){
         std::lock_guard<std::mutex> lock(mutex_);
         if(!clipcore::reorder_layers(layers_,backToFront,[](const auto& l){return l.uuid;}))return false;
+        snapshotCache_.invalidate();
         selected_=-1;dragging_=false;cropDragging_=false;clearGuides();update();
         return true;
     }
@@ -476,7 +480,7 @@ public:
         if(selected_<0||size_t(selected_)>=layers_.size())return;
         auto& t=layers_[size_t(selected_)].transform;
         auto v=clipcore::visible_rect(t);
-        t=clipcore::move_transform(clipcore::scale_transform(t,factor,v.x+v.w/2,v.y+v.h/2),0,0);}
+        t=clipcore::move_transform(clipcore::scale_transform(t,factor,v.x+v.w/2,v.y+v.h/2),0,0);snapshotCache_.invalidate();}
         if(changed_)changed_();
     }
 };
