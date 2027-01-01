@@ -28,8 +28,11 @@
 #include "../src/preview_timing.hpp"
 
 class VideoCanvas final : public QWidget {
+public:
     using Source = std::shared_ptr<obs_source_t>;
     struct Layer { Source source; QString uuid; clipcore::Transform transform; bool visible{true}; bool locked{}; };
+    struct Snapshot { std::vector<Layer> layers; clipcore::CanvasSize size; };
+private:
     mutable std::mutex mutex_;
     std::vector<Layer> layers_;
     // Never attach a native swapchain to the dock: Qt composites a bounded
@@ -165,8 +168,16 @@ class VideoCanvas final : public QWidget {
         }
     }
     static void draw(VideoCanvas* self,uint32_t cx,uint32_t cy){
-        std::vector<Layer> layers;clipcore::CanvasSize size;
-        {std::lock_guard<std::mutex> lock(self->mutex_);layers=self->layers_;size=self->canvasSize_;}
+        drawSnapshot(self->snapshot(),cx,cy);
+    }
+public:
+    Snapshot snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {layers_,canvasSize_};
+    }
+    static void drawSnapshot(const Snapshot& snapshot,uint32_t cx,uint32_t cy){
+        const auto& layers=snapshot.layers;
+        const auto size=snapshot.size;
         const float canvasW=float(size.width),canvasH=float(size.height);
         auto view=clipcore::viewport(cx,cy,ratio);
         if(view.w<1||view.h<1)return;
@@ -462,3 +473,4 @@ public:
         if(changed_)changed_();
     }
 };
+
