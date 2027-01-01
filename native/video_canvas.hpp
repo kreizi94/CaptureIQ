@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cmath>
 #include "../src/layout_geometry.hpp"
+#include "../src/layer_order.hpp"
 #include "../src/preview_timing.hpp"
 
 class VideoCanvas final : public QWidget {
@@ -459,6 +460,12 @@ public:
         if(from<0||to<0||static_cast<size_t>(from)>=layers_.size()||static_cast<size_t>(to)>=layers_.size())return false;
         std::swap(layers_[static_cast<size_t>(from)],layers_[static_cast<size_t>(to)]);
         selected_=to;dragging_=false;cropDragging_=false;clearGuides();return true;
+    }
+    bool reorder(const std::vector<QString>& backToFront){
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!clipcore::reorder_layers(layers_,backToFront,[](const auto& l){return l.uuid;}))return false;
+        selected_=-1;dragging_=false;cropDragging_=false;clearGuides();update();
+        return true;
     }
     void clear(){
         while(count()>0)remove(count()-1);
