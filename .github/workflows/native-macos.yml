@@ -1,15 +1,9 @@
 name: Native macOS dock (experimental)
 on:
   workflow_dispatch:
+  # The dock job is a required check for main, including documentation PRs.
   pull_request:
     branches: [main]
-    paths:
-      - 'native/**'
-      - 'src/**'
-      - 'tests/**'
-      - 'packaging/**'
-      - 'scripts/package-macos.sh'
-      - '.github/workflows/native-macos.yml'
   push:
     branches: [main]
     paths:
