@@ -10,9 +10,11 @@
 #include <QHideEvent>
 #include <QResizeEvent>
 #include <QTimer>
+#include <QMetaObject>
 #include <QImage>
 #include <QPainter>
 #include <chrono>
+#include <array>
 #include <utility>
 #include <QString>
 #include <functional>
@@ -23,6 +25,7 @@
 #include <atomic>
 #include <cmath>
 #include "../src/layout_geometry.hpp"
+#include "../src/preview_timing.hpp"
 
 class VideoCanvas final : public QWidget {
     using Source = std::shared_ptr<obs_source_t>;
@@ -34,12 +37,16 @@ class VideoCanvas final : public QWidget {
     clipcore::CanvasSize canvasSize_{};
     bool rendering_{};
     gs_texrender_t* target_{};
-    gs_stagesurf_t* staging_{};
-    bool staged_{};
-    std::chrono::steady_clock::time_point lastFrame_{};
+    struct Stage { gs_stagesurf_t* surface{};bool pending{}; };
+    std::array<Stage,2> staging_{};
+    size_t nextStage_{};
+    clipcore::PreviewFrameGate frameGate_;
     mutable std::mutex frameMutex_;
     QImage latestFrame_;
-    QTimer repaintTimer_;
+    uint64_t frameSerial_{};
+    std::atomic_bool repaintQueued_{false};
+    uint64_t lastPaintedSerial_{},logBaseSerial_{},paintedFrames_{};
+    std::chrono::steady_clock::time_point logStart_{};
     static constexpr uint32_t previewW=540,previewH=960;
     bool enabled_{};
     bool showing_{};
@@ -76,26 +83,26 @@ class VideoCanvas final : public QWidget {
         if(!enabled_||rendering_||!isVisible())return;
         setShowing(true);
         rendering_=true;
-        lastFrame_={};
+        frameGate_.reset();nextStage_=0;
+        {std::lock_guard<std::mutex> lock(frameMutex_);lastPaintedSerial_=logBaseSerial_=frameSerial_;}
+        paintedFrames_=0;logStart_=std::chrono::steady_clock::now();
         obs_add_main_rendered_callback(&VideoCanvas::renderPreview,this);
-        repaintTimer_.start();
         update();
     }
     void stopRendering(){
-        repaintTimer_.stop();
         if(rendering_){
             // OBS waits for an in-flight callback before returning from removal.
             obs_remove_main_rendered_callback(&VideoCanvas::renderPreview,this);
             rendering_=false;
         }
-        if(target_||staging_){
+        if(target_||std::any_of(staging_.begin(),staging_.end(),[](const Stage& slot){return slot.surface!=nullptr;})){
             obs_enter_graphics();
-            if(staging_)gs_stagesurface_destroy(staging_);
+            for(auto& slot:staging_){if(slot.surface)gs_stagesurface_destroy(slot.surface);slot={};}
             if(target_)gs_texrender_destroy(target_);
             obs_leave_graphics();
-            staging_=nullptr;target_=nullptr;
+            target_=nullptr;
         }
-        staged_=false;
+        nextStage_=0;
         {std::lock_guard<std::mutex> lock(frameMutex_);latestFrame_=QImage();}
         setShowing(false);
         dragging_=false;cropDragging_=false;clearGuides();
@@ -103,25 +110,39 @@ class VideoCanvas final : public QWidget {
     }
     static void renderPreview(void* param){
         auto* self=static_cast<VideoCanvas*>(param);
-        const auto now=std::chrono::steady_clock::now();
-        if(now-self->lastFrame_<std::chrono::milliseconds(40))return;
-        self->lastFrame_=now;
+        // One preview per OBS tick (even with several video mixes), up to 60fps.
+        if(!self->frameGate_.accept(obs_get_video_frame_time()))return;
         if(!self->target_)self->target_=gs_texrender_create(GS_BGRA,GS_ZS_NONE);
-        if(!self->staging_)self->staging_=gs_stagesurface_create(previewW,previewH,GS_BGRA);
-        if(!self->target_||!self->staging_)return;
-        // Read the previous completed preview, not the texture just submitted.
-        if(self->staged_){
+        auto& slot=self->staging_[self->nextStage_];
+        self->nextStage_=(self->nextStage_+1)%self->staging_.size();
+        if(!slot.surface)slot.surface=gs_stagesurface_create(previewW,previewH,GS_BGRA);
+        if(!self->target_||!slot.surface)return;
+        // Alternate two staging buffers so the GPU has two ticks to complete
+        // readback rather than synchronizing on the immediately preceding draw.
+        if(slot.pending){
             uint8_t* pixels=nullptr;uint32_t stride=0;
-            if(gs_stagesurface_map(self->staging_,&pixels,&stride)){
-                if(pixels&&stride>=previewW*4){
-                    const QImage view(pixels,int(previewW),int(previewH),int(stride),QImage::Format_RGB32);
-                    auto image=view.copy();
-                    std::lock_guard<std::mutex> lock(self->frameMutex_);
-                    self->latestFrame_=std::move(image);
+            if(!gs_stagesurface_map(slot.surface,&pixels,&stride))return;
+            if(pixels&&stride>=previewW*4){
+                const QImage view(pixels,int(previewW),int(previewH),int(stride),QImage::Format_RGB32);
+                auto image=view.copy();
+                if(!image.isNull()){
+                    {
+                        std::lock_guard<std::mutex> lock(self->frameMutex_);
+                        self->latestFrame_=std::move(image);
+                        ++self->frameSerial_;
+                    }
+                    // Deliver the newest frame immediately; never queue
+                    // a backlog of GUI paint requests or retain old frames.
+                    if(!self->repaintQueued_.exchange(true)){
+                        QMetaObject::invokeMethod(self,[self]{
+                            self->repaintQueued_=false;
+                            if(self->rendering_)self->update();
+                        },Qt::QueuedConnection);
+                    }
                 }
-                gs_stagesurface_unmap(self->staging_);
-            }else return; // Do not overwrite a staging surface that is not ready.
-            self->staged_=false;
+            }
+            gs_stagesurface_unmap(slot.surface);
+            slot.pending=false;
         }
         gs_texrender_reset(self->target_);
         if(!gs_texrender_begin(self->target_,previewW,previewH))return;
@@ -139,8 +160,8 @@ class VideoCanvas final : public QWidget {
         gs_set_linear_srgb(oldLinear);
         gs_texrender_end(self->target_);
         if(auto* texture=gs_texrender_get_texture(self->target_)){
-            gs_stage_texture(self->staging_,texture);
-            self->staged_=true;
+            gs_stage_texture(slot.surface,texture);
+            slot.pending=true;
         }
     }
     static void draw(VideoCanvas* self,uint32_t cx,uint32_t cy){
@@ -191,11 +212,21 @@ protected:
         if(v.w<1||v.h<1)return;
         const QRectF viewport(v.x,v.y,v.w,v.h);
         painter.fillRect(viewport,Qt::black);
-        QImage image;
-        {std::lock_guard<std::mutex> lock(frameMutex_);image=latestFrame_;}
+        QImage image;uint64_t serial=0;
+        {std::lock_guard<std::mutex> lock(frameMutex_);image=latestFrame_;serial=frameSerial_;}
         if(!image.isNull()){
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
             painter.drawImage(viewport,image);
+            if(rendering_&&serial!=lastPaintedSerial_){
+                lastPaintedSerial_=serial;++paintedFrames_;
+                const auto now=std::chrono::steady_clock::now();
+                const double elapsed=std::chrono::duration<double>(now-logStart_).count();
+                if(elapsed>=5.0){
+                    blog(LOG_INFO,"[CaptureIQ Shorts] Preview FPS: %.1f displayed / %.1f rendered (OBS %.1f)",
+                        double(paintedFrames_)/elapsed,double(serial-logBaseSerial_)/elapsed,obs_get_active_fps());
+                    logStart_=now;logBaseSerial_=serial;paintedFrames_=0;
+                }
+            }
         }
         painter.setClipRect(viewport);
         clipcore::Rect r;bool locked=false,selected=false;
@@ -347,8 +378,6 @@ public:
         setMouseTracking(true);
         setFocusPolicy(Qt::StrongFocus);
         setAttribute(Qt::WA_OpaquePaintEvent);
-        repaintTimer_.setInterval(40);
-        connect(&repaintTimer_,&QTimer::timeout,this,[this]{update();});
     }
     ~VideoCanvas() override{shutdown();}
     void setPreview(bool on){enabled_=on;if(on)startRendering();else stopRendering();}
