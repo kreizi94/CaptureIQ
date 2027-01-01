@@ -1,6 +1,15 @@
 name: Native macOS dock (experimental)
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'packaging/**'
+      - 'scripts/package-macos.sh'
+      - '.github/workflows/native-macos.yml'
   push:
     branches: [main]
     paths:
@@ -110,6 +119,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
   publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: dock
     runs-on: ubuntu-latest
     env:
