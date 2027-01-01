@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.10.0-dev
+# CaptureIQ — Entwicklungsstand 0.11.0-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -44,3 +44,9 @@ Shorts und Live sind unabhängige 9:16-Layouts. Beide nutzen dieselben verfügba
 
 #### Gemeinsame Video-Einstellungen
 Das Auflösungs-Dropdown im Dock entfällt. Über das Zahnrad lassen sich Shorts/Aufnahme und Live/Kamera getrennt konfigurieren: „Globale OBS-Einstellungen übernehmen“ oder eigene 9:16-Auflösung und FPS. Die globalen Audioencoder, Spuren und Aufnahmeparameter bleiben unverändert. Neue Szenensammlungen übernehmen beide globalen Einstellungen; zuvor gespeicherte manuelle Breiten bleiben bestehen. Die OBS-Hauptgrafikschleife bestimmt den Takt aller Leinwände: nur exakte ganzzahlige FPS-Teiler (z. B. 60 → 30) sind ohne künstliche Frames möglich. Shorts benutzt den Encoder-FPS-Divisor; Live übergibt nur jedes n-te Frame mit passender Sample-Dauer. Die tatsächliche FPS-Annahme durch die macOS-Kameraerweiterung und Empfänger muss separat getestet werden. Einstellungen werden pro Szenensammlung gespeichert; laufende Ausgaben lassen sich nicht umkonfigurieren. XML-Exporte sind weiterhin ein separater Folgeschritt.
+
+### 0.11.0 — Unabhängige Aufnahmesteuerung
+Aufnahme und Replay haben je einen persistenten Modus: Automatisch (folgt OBS), Manuell (eigene Start-/Stopp-/Speichersteuerung nur im Shorts-Tab), Deaktiviert. Manuelle Ausgabe startet keinen globalen OBS-Output, liest das aktive erweiterte OBS-Aufnahmeprofil und verwendet dessen separaten Aufnahmeencoder, Standard-Dateiformat, Audiomischungen und Bitraten. Im einfachen Modus, bei benutzerdefiniertem FFmpeg oder gemeinsamem Stream-Encoder wird ein klarer Hinweis ausgegeben; die bisherige automatische Kopplung bleibt verfügbar. Dateien liegen weiterhin im Unterordner CaptureIQ Shorts. Beim Profil-/Szenensammlungswechsel stoppen die Ausgaben. Die Modi sind während laufender Shorts-Ausgaben nicht umstellbar.
+
+### Geplante Export-Pipeline
+Drei Modi: fertiges Reel ohne zusätzliche Projektdatei, Schnittprojekt (XML + referenzierte Medien), oder beides. Zielprogramme DaVinci Resolve, Premiere Pro und Final Cut Pro mit geeigneten XML-Dialekten. Individueller Vor-/Nachlauf nur in der XML-Timeline: 30 Sekunden Reel + je 5 Sekunden verfügbare Aufnahme = 40 Sekunden Timeline; Marker kennzeichnen den eigentlichen KI-Schnitt. Keine Löschung globaler OBS-Medien; temporäres CaptureIQ-Rohmaterial nur nach erfolgreichem finalem Render und wenn nicht von XML benötigt. Analyse, Render und XML-Export sind noch nicht implementiert.
