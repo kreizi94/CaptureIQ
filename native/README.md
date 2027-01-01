@@ -1,4 +1,4 @@
-# CaptureIQ Shorts — 0.7.3-dev
+# CaptureIQ Shorts — 0.7.4-dev
 
 Experimenteller OBS-Dock-Adapter für Apple Silicon (OBS 33.1.0; Testinstallation 33.1.0-beta1), Windows x64 folgt. Der alte Bundle- und Dock-Schlüssel bleibt zur Aktualisierung erhalten.
 
@@ -8,7 +8,7 @@ Experimenteller OBS-Dock-Adapter für Apple Silicon (OBS 33.1.0; Testinstallatio
 - Videoquelle in der Liste oder auf der Leinwand auswählen und verschieben. Klicks wählen die vorderste sichtbare Quelle, außer ein Griff der aktuellen Auswahl wird getroffen. Beim Verschieben rasten sichtbare Kanten und Mittelpunkte an der Leinwand ein (goldene Hilfslinien, Cmd deaktiviert das Einrasten). Pfeiltasten bewegen die fokussierte Videoquelle um 1 Leinwandpixel, Shift + Pfeiltasten um 10. Acht Griffe skalieren proportional, auch wenn Teile der Quelle über die Leinwand hinausragen. Shift + Griff zieht eine Achse frei; Option/Alt + Griff schneidet zerstörungsfrei zu.
 - Sichtbarkeit direkt per Checkbox in der Quellenliste, Doppelklick für Position & Größe. Rechtsklick auf die Quelle oder den Listeneintrag: Sichtbarkeit, Positionssperre, numerische Position/Größe in Leinwandpixeln und Zuschnitt in Prozent, Zentrieren, Ausrichten an Rändern und Mittelachsen, Einpassen, Ausfüllen, Zurücksetzen, Ebenenreihenfolge und Entfernen. Alle Änderungen bleiben CaptureIQ-lokal.
 - Die permanenten Größen-, Zuschnitt- und Reihenfolge-Buttons entfallen; die Quellenauswahl bleibt. Kameraeigenschaften, globale OBS-Filter, Rotation und Spiegelung sind noch nicht Bestandteil dieses Editors.
-- Vorschau startet pausiert. Pausieren/Verbergen beendet den Vorschau-Rendercallback und gibt Showing-Referenzen sowie Grafikressourcen frei. Die Vorschau wird aus einer begrenzten 540 × 960-Textur mit höchstens 25 Bildern/s in einem normalen Qt-Widget gezeichnet statt über eine separate native Swapchain. Das vermeidet die native Dock-Verschiebung und ist unabhängig von der Zielauflösung. Performance und Bilddarstellung müssen auf macOS praktisch überprüft werden.
+- Vorschau startet pausiert. Pausieren/Verbergen beendet den Vorschau-Rendercallback und gibt Showing-Referenzen sowie Grafikressourcen frei. Die Vorschau wird aus einer begrenzten 540 × 960-Textur synchron zum OBS-Videotakt mit höchstens 60 Bildern/s in einem normalen Qt-Widget gezeichnet statt über eine separate native Swapchain. Zwei wechselnde Staging-Puffer und ereignisgesteuerte GUI-Updates vermeiden den bisherigen 40-ms-Takt. Das OBS-Log meldet alle fünf Sekunden die tatsächlich angezeigte und gerenderte Vorschau-Bildrate. Das vermeidet die native Dock-Verschiebung und ist unabhängig von der Zielauflösung. Performance und Bilddarstellung müssen auf macOS praktisch überprüft werden.
 - Auswahl, Reihenfolge, normalisierte Position, Größe und Zuschnitt, freie Skalierung, Sichtbarkeit und Sperre werden im eigenen versionierten Feld der jeweiligen OBS-Szenensammlung gespeichert. Gespeichert wird über die OBS-Frontend-Save-Schnittstelle nach Bedienaktionen (nicht pro Mausbewegung). UUIDs dienen zur Wiederherstellung; fehlende Quellen werden nicht anhand ihres Namens ersetzt.
 - Testmodus: keine separate Aufnahme, keine Analyse, kein Replay, kein Export.
 
@@ -23,7 +23,7 @@ GitHub Actions → **Native macOS dock (experimental)** → Run workflow (main),
 6. Zwischen zwei Szenensammlungen wechseln und jede Anordnung getrennt prüfen. Quelle umbenennen, löschen und erneut anlegen; keine falsche Identität übernehmen.
 7. Keine zusätzliche Aufnahme oder Änderungen bestehender OBS-Szenen. Erst danach die separate Medienaufnahme implementieren.
 
-SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.7.3-dev stehen aus.
+SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.7.4-dev stehen aus.
 
 ## Normaler macOS-Installer
 Der Installer nutzt ausschließlich die aktuelle Benutzer-Domain und den bisherigen CaptureIQ-Bundle-Pfad. Er enthält keine Installationsskripte, deklariert OBS als zu schließende Anwendung und ersetzt das Plugin-Bundle, nicht die OBS-Szenensammlungen. Die CI prüft die tatsächliche Installation im Home-Verzeichnis des macOS-Runners. Die PKG ist eine experimentelle, noch nicht notarisierte Testversion; macOS kann eine einmalige manuelle Sicherheitsfreigabe pro Paket anfordern. Für die spätere öffentliche Distribution sind Developer-ID- und Installer-Signierung sowie Notarisierung weiterhin offen. Die frühere manuelle Skriptlösung wird nicht mehr mitgeliefert. Builds stehen direkt in GitHub Releases zur Verfügung.
