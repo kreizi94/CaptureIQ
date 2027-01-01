@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.9.1-dev
+# CaptureIQ — Entwicklungsstand 0.10.0-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -31,6 +31,13 @@ Die Update-Abfrage verwendet im Hintergrund libcurl mit regulärer TLS-Zertifika
 OBS bleibt die einzige Aufnahme- und Replay-Steuerung. CaptureIQ übernimmt den aktiven Encoder samt Einstellungen, OBS-Videotakt, Audio-Mix-Spuren und Replay-Grenzen. Normale OBS-Aufnahmen und Replays bleiben unverändert; Hochformat-Dateien werden in `CaptureIQ Shorts` unter dem jeweiligen Aufnahmeverzeichnis angelegt. Unterstützt sind Standard-Ausgaben (FFmpeg-Muxer, Hybrid-MP4/MOV) und der native OBS-Replay-Puffer. Ein benutzerdefinierter FFmpeg-Ausgang wird nicht gekoppelt. Die Auflösung kann während aktiver Ausgaben nicht gewechselt werden. Der Replay-Speicherimpuls folgt dem tatsächlichen OBS-Speichersignal; die Endzeitpunkte können geringfügig abweichen. Ressourcenbedarf und tatsächliche Ausgabe-FPS müssen im Test geprüft werden.
 
 ## Layout-Tabs
-Shorts und Live sind unabhängige 9:16-Layouts. Beide nutzen dieselben verfügbaren OBS-Quellen, speichern Auswahl, Reihenfolge, Sichtbarkeit, Sperre, Transformation und Auflösung aber getrennt pro Szenensammlung. + öffnet eine Mehrfachauswahl. Listenreihenfolge: oben = Vordergrund; Drag-and-drop verändert nur das aktive Layout. Auge und Schloss steuern die jeweilige Videoquelle. Rein audiofähige Quellen sind informativ, die Audiospuren der Aufnahme bleiben global. Die bisherige Shorts-Speicherreihenfolge wird kompatibel beibehalten; Wechsel auf Live verändert keine laufende Shorts-Aufnahme. Live ist in 0.9.0 zunächst ein Vorschau-Layout, noch ohne virtuelle Kamera.
+Shorts und Live sind unabhängige 9:16-Layouts. Beide nutzen dieselben verfügbaren OBS-Quellen, speichern Auswahl, Reihenfolge, Sichtbarkeit, Sperre, Transformation und Auflösung aber getrennt pro Szenensammlung. + öffnet eine Mehrfachauswahl. Listenreihenfolge: oben = Vordergrund; Drag-and-drop verändert nur das aktive Layout. Auge und Schloss steuern die jeweilige Videoquelle. Rein audiofähige Quellen sind informativ, die Audiospuren der Aufnahme bleiben global. Die bisherige Shorts-Speicherreihenfolge wird kompatibel beibehalten; Wechsel auf Live verändert keine laufende Shorts-Aufnahme. Live kann über den Kamera-Button neben + die vorhandene OBS-Kameraerweiterung auf macOS mit der eigenständigen Live-Leinwand versorgen.
 
 0.9.1: Quellenschaltflächen verwenden OBS-eigene Toolbar, Icon-Ressourcen und Theme-Klassen (`icon-plus`, `indicator-visibility`, `indicator-lock`). Keine feste Breite für den Plus-Button; Bedienung und Layoutspeicherung bleiben unverändert. Sichtprüfung mit Standard-/Hell-/Dunkel-Theme auf macOS erforderlich.
+
+
+### 0.10.0 — Live-Kamera (macOS, Laufzeittest ausstehend)
+- Kamera-Button neben + startet/stoppt ausschließlich die Live-Leinwand, auch wenn Shorts aktiv oder das Dock verborgen ist. Aufnahme und Replay bleiben gekoppelt an OBS, inklusive der tatsächlich aktiven Audioencoder und Audiomischungen.
+- Nutzt die bereits installierte OBS-Kameraerweiterung. Vor dem Start andere virtuelle Kameras (auch Aitum) beenden. Im Zielprogramm „OBS Virtual Camera“ auswählen. Kein eigener Kameratreiber, kein Audio über die Kamera. Formatannahme und Bildrate durch Zielprogramme sind separat zu testen.
+- Test: 1080 × 1920 Live, 1440 × 2560 Shorts; Live-Kamera starten, Tab wechseln, Vorschau pausieren, gleichzeitig global aufnehmen/Replay speichern, Kamera stoppen. Im Empfänger muss das unabhängige Live-Bild ohne Verzerrung erscheinen; Shorts-Dateien müssen unverändert bleiben. Aitum bis zum erfolgreichen Test behalten.
+- Export-Voreinstellungen und tatsächliche XML-Timeline-Ausgabe für Resolve/Premiere sind ein separater nächster Schritt; noch nicht verfügbar.
