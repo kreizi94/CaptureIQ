@@ -1,8 +1,14 @@
-# CaptureIQ — Entwicklungsstand 0.11.0-dev
+# CaptureIQ — Entwicklungsstand 0.12.0-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
 Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau im Qt-Dock, automatisch aus den OBS-Aufnahme-/Basis-Einstellungen übernommene oder manuell gewählte 9:16-Leinwandauflösung, acht sichtbare Maus-Griffe, Zuschnitt per Option, freie Skalierung per Shift, lokales Quellen-Kontextmenü, Einrasten mit Hilfslinien, Tastatursteuerung und direkte Sichtbarkeitsschalter und Speicherung je OBS-Szenensammlung. **Die Hochformat-Ausgabe folgt automatisch der globalen OBS-Aufnahme und dem OBS-Replay-Puffer.** Analyse und automatische Clip-Produktion sind noch nicht integriert; die neue native Aufnahmefunktion muss auf macOS praktisch abgenommen werden.
+
+## Leistung (0.12.0)
+- Unveränderte Layouts werden als unveränderliche Snapshots zwischen Vorschau und Ausgaben wiederverwendet; Änderungen an Quellen oder Transformationen invalidieren den Cache.
+- Während des Streams prüft CaptureIQ alle drei Sekunden die OBS-Hauptvideo-Zähler für Rendering- und Encoding-Lag. Eine Warnung erscheint ab zwei aufeinanderfolgenden Intervallen mit mindestens 1 % Verzögerung und verschwindet nach drei Intervallen unter 0,25 %. Die Messung erfasst nicht alle separaten Encoder oder Drittanbieter-Ausgaben.
+- Die Warnung ändert keine Ausgabequalität und stoppt keine Aufnahme. Im Leerlauf ist der zusätzliche Überwachungstimer aus. KI-Verarbeitung ist noch nicht integriert.
+- Laufzeitabnahme: identisches OBS-Profil, Szene und Quellen, jeweils mindestens fünf Minuten Stream + Replay mit 0.11.0 und 0.12.0, ohne Aitum-Replay. Vorschau sichtbar und pausiert getrennt messen; Replay speichern, Dateiintegrität, Auflösung, FPS und Audiospuren prüfen. OBS-Statistik und Activity Monitor (CPU, RAM, GPU soweit verfügbar) dokumentieren. Keine behauptete Einsparung vor Messung.
 
 ## Entwicklung
 - [Native Bedienung und Abnahme](native/README.md)
