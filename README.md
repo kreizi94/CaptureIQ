@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.8.0-dev
+# CaptureIQ — Entwicklungsstand 0.9.0-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -29,3 +29,6 @@ Die Update-Abfrage verwendet im Hintergrund libcurl mit regulärer TLS-Zertifika
 
 ## Gekoppelte Aufnahme und Replay
 OBS bleibt die einzige Aufnahme- und Replay-Steuerung. CaptureIQ übernimmt den aktiven Encoder samt Einstellungen, OBS-Videotakt, Audio-Mix-Spuren und Replay-Grenzen. Normale OBS-Aufnahmen und Replays bleiben unverändert; Hochformat-Dateien werden in `CaptureIQ Shorts` unter dem jeweiligen Aufnahmeverzeichnis angelegt. Unterstützt sind Standard-Ausgaben (FFmpeg-Muxer, Hybrid-MP4/MOV) und der native OBS-Replay-Puffer. Ein benutzerdefinierter FFmpeg-Ausgang wird nicht gekoppelt. Die Auflösung kann während aktiver Ausgaben nicht gewechselt werden. Der Replay-Speicherimpuls folgt dem tatsächlichen OBS-Speichersignal; die Endzeitpunkte können geringfügig abweichen. Ressourcenbedarf und tatsächliche Ausgabe-FPS müssen im Test geprüft werden.
+
+## Layout-Tabs
+Shorts und Live sind unabhängige 9:16-Layouts. Beide nutzen dieselben verfügbaren OBS-Quellen, speichern Auswahl, Reihenfolge, Sichtbarkeit, Sperre, Transformation und Auflösung aber getrennt pro Szenensammlung. + öffnet eine Mehrfachauswahl. Listenreihenfolge: oben = Vordergrund; Drag-and-drop verändert nur das aktive Layout. Auge und Schloss steuern die jeweilige Videoquelle. Rein audiofähige Quellen sind informativ, die Audiospuren der Aufnahme bleiben global. Die bisherige Shorts-Speicherreihenfolge wird kompatibel beibehalten; Wechsel auf Live verändert keine laufende Shorts-Aufnahme. Live ist in 0.9.0 zunächst ein Vorschau-Layout, noch ohne virtuelle Kamera.
