@@ -53,3 +53,10 @@ Das Auflösungs-Dropdown im Dock entfällt. Über das Zahnrad lassen sich Shorts
 
 ### 0.10.1 – Startfehler behoben
 Der Dock-Konstruktor darf den OBS-Aufnahmeoutput nicht abfragen: Der Frontend-Outputhandler ist zu diesem Zeitpunkt noch nicht initialisiert (macOS EXC_BAD_ACCESS in ShortsDock::applyResolution, Build 31.1). Anzeige der FPS nutzt im Leerlauf den globalen Videotakt und während der Ausgabe den beim Start übernommenen/gesetzten FPS-Divisor. Die Aufnahme- und Kameraeinstellungen bleiben unverändert. Frischer Start von OBS mit installiertem Plugin muss zusätzlich zur CI-Installation praktisch geprüft werden.
+
+### 0.11.0 — Manuelle Ausgabe
+- Modi für Aufnahme und Replay getrennt und pro Szenensammlung gespeichert; Standard bleibt Automatisch. Manuelle Ausgabe startet unabhängig von globalen OBS-Ausgaben, verwendet das Standard-Aufnahmeprofil im erweiterten OBS-Ausgabemodus mit separatem Aufnahmeencoder. Andere Profile werden mit verständlicher Fehlermeldung abgelehnt.
+- Manuelle Aufnahmespurzuweisung und Bitrate folgen den gespeicherten OBS-Aufnahmeprofilwerten; aktive globale Audiomischungen werden verwendet. Manuelle Aufnahme und Replay teilen sich den privaten Videoencoder bei identischer Konfiguration.
+- Erst nach OBS FINISHED_LOADING sind manuelle Starts und Frontend-Ausgabeabfragen möglich; Profilwechsel stoppt aktive Ausgaben.
+- Laufzeittest: OBS frisch starten (ohne Crash), globale OBS-Aufnahme aus, Aufnahme Manuell, Replay Deaktiviert. CaptureIQ starten/stoppen und Datei prüfen (Auflösung/FPS/Audio-Track-Mapping); anschließend Replay Manuell starten/speichern/stoppen und Dauer/Dateien prüfen. Globale OBS-Ausgabe während manueller Ausgabe starten/stoppen und sicherstellen, dass diese unverändert weiterläuft. Automatik/Deaktiviert separat prüfen, Modi nach Neustart kontrollieren.
+- KI-Reel und XML-Exporte folgen als eigene Meilensteine, inklusive benutzerdefiniertem Vor-/Nachlauf.
