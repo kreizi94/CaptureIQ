@@ -7,6 +7,7 @@
 #include <QListWidget>
 #include <QStackedWidget>
 #include "video_canvas.hpp"
+#include "coupled_output.hpp"
 #include <QLabel>
 #include <QPushButton>
 #include <QTimer>
@@ -44,13 +45,13 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.7.4-dev"
+#define CAPTUREIQ_VERSION "0.8.0-dev"
 #endif
 #include "../src/source_selection.hpp"
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) {
-    return "CaptureIQ Shorts preview and source selection prototype";
+    return "CaptureIQ Shorts portrait recording and replay companion";
 }
 
 namespace {
@@ -88,6 +89,8 @@ public:
 class ShortsDock final : public QWidget {
     clipcore::SourceSelection selection_;
     VideoCanvas* canvas_;
+    captureiq::CoupledOutput outputs_;
+    QTimer* outputTimer_{};
     QStackedWidget* stack_;
     QComboBox* available_;
     QListWidget* layers_;
@@ -142,7 +145,7 @@ class ShortsDock final : public QWidget {
         return clipcore::portrait_resolution(w,h);
     }
     void applyResolution(){
-        if(!format_||!canvas_)return;
+        if(!format_||!canvas_||outputs_.busy())return;
         auto size=canvas_->canvasSize();
         if(resolutionMode_==Manual)size=clipcore::portrait_resolution(manualWidth_,manualWidth_);
         else{
@@ -497,8 +500,8 @@ public:
             if(auto* item=layers_->itemAt(pos))showLayerMenu(layers_->row(item),layers_->viewport()->mapToGlobal(pos));
         });
         canvas_->setContextHandler([this](int i,QPoint pos){showLayerMenu(rowForVideo(i),pos);});
-        status_=new QLabel(tr("Layout-Test · Keine zusätzliche Aufnahme"),this);
-        status_->setWordWrap(true);layout->addWidget(status_);
+        status_=new QLabel(tr("Aufnahme: Inaktiv · Replay: Inaktiv"),this);
+        status_->setWordWrap(true);status_->setToolTip(tr("Aufnahme und Replay folgen OBS automatisch. Audio stammt aus den globalen OBS-Aufnahmespuren. Dateien: Unterordner CaptureIQ Shorts."));layout->addWidget(status_);
         connect(preview_,&QPushButton::toggled,this,[this](bool on){
             syncPreview();
             preview_->setText(on?tr("Vorschau pausieren"):tr("Vorschau starten"));
@@ -529,6 +532,8 @@ public:
         canvas_->setSelectionHandler([this](int i){layers_->setCurrentRow(rowForVideo(i));});
         timer_=new QTimer(this);timer_->setInterval(1500);
         connect(timer_,&QTimer::timeout,this,[this]{refresh();});
+        outputTimer_=new QTimer(this);outputTimer_->setInterval(100);
+        connect(outputTimer_,&QTimer::timeout,this,[this]{syncOutputs();});
         updateTools();
     }
     void moveRow(int row,int delta){
@@ -565,10 +570,10 @@ public:
             }
             updatePicker();
         }
-        status_->setText(tr("Layout-Test · OBS-Aufnahme: %1")
-            .arg(obs_frontend_recording_active()?tr("Aktiv"):tr("Inaktiv")));
+        status_->setText(outputs_.status());
     }
     void requestSave(){
+        if(outputs_.busy())outputs_.tick(canvas_->snapshot());
         if(ready_)obs_frontend_save();
     }
     void saveLayout(obs_data_t* data){
@@ -616,7 +621,7 @@ public:
     }
     void finishCollection(){
         if(ready_)return;
-        if(!pending_){ready_=true;refresh();return;}
+        if(!pending_){ready_=true;refresh();syncExistingOutputs();return;}
         clearLayout();
         refresh();
         QJsonParseError error{};
@@ -651,9 +656,10 @@ public:
             }
         }
         if(layers_->count()){layers_->setCurrentRow(0);canvas_->select(videoIndex(0));}
-        pending_=false;ready_=true;updatePicker();
+        pending_=false;ready_=true;updatePicker();syncExistingOutputs();
     }
     void pauseForCollection(){
+        outputTimer_->stop();outputs_.shutdown();format_->setEnabled(true);
         if(ready_){
             auto* data=obs_data_create();
             saveLayout(data);
@@ -684,8 +690,39 @@ public:
         }
         syncPreview();
     }
-    ~ShortsDock() override{stopUpdateCheck();}
-    void shutdown(){timer_->stop();stopUpdateCheck();canvas_->shutdown();}
+    void syncExistingOutputs(){
+        if(!ready_)return;
+        if(obs_frontend_recording_active()&&!outputs_.recording())outputEvent(OBS_FRONTEND_EVENT_RECORDING_STARTED);
+        if(obs_frontend_replay_buffer_active()&&!outputs_.replaying())outputEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
+    }
+    void syncOutputs(){
+        outputs_.tick(canvas_->snapshot());
+        status_->setText(outputs_.status());
+        format_->setEnabled(!outputs_.busy());
+        if(!outputs_.busy()){outputTimer_->stop();applyResolution();}
+    }
+    void outputEvent(obs_frontend_event event){
+        switch(event){
+        case OBS_FRONTEND_EVENT_RECORDING_STARTED:
+            if(ready_&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvas_->snapshot());}
+            break;
+        case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
+            if(ready_&&!outputs_.replaying()){applyResolution();outputs_.startReplay(canvas_->snapshot());}
+            break;
+        case OBS_FRONTEND_EVENT_RECORDING_STOPPING:
+        case OBS_FRONTEND_EVENT_RECORDING_STOPPED: outputs_.stopRecording();break;
+        case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING:
+        case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: outputs_.stopReplay();break;
+        case OBS_FRONTEND_EVENT_RECORDING_PAUSED: outputs_.pauseRecording(true);break;
+        case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: outputs_.pauseRecording(false);break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: outputs_.shutdown();break;
+        default:return;
+        }
+        syncOutputs();
+        if(outputs_.busy())outputTimer_->start();
+    }
+    ~ShortsDock() override{outputs_.shutdown();stopUpdateCheck();}
+    void shutdown(){timer_->stop();outputTimer_->stop();outputs_.shutdown();stopUpdateCheck();canvas_->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();
@@ -711,6 +748,7 @@ void frontendEvent(enum obs_frontend_event event,void*) {
     else if(event==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING && dock)dock->pauseForCollection();
     else if(event==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP && dock)dock->resetCollection();
     else if((event==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED||event==OBS_FRONTEND_EVENT_FINISHED_LOADING)&&dock)dock->finishCollection();
+    else if(dock)dock->outputEvent(event);
 }
 void collectionSave(obs_data_t* data,bool saving,void*){
     if(!dock||!data)return;
@@ -723,6 +761,7 @@ bool obs_module_load(void) {
     curlReady=curl_global_init(CURL_GLOBAL_DEFAULT)==CURLE_OK;
     if(!curlReady)blog(LOG_WARNING,"[CaptureIQ Shorts] Could not initialize system libcurl");
     blog(LOG_INFO,"[CaptureIQ Shorts] Loaded %s Build %d.%d",CAPTUREIQ_VERSION,CAPTUREIQ_BUILD,CAPTUREIQ_BUILD_ATTEMPT);
+    captureiq::PortraitComposition::registerType();
     dock=new ShortsDock;
     if(!obs_frontend_add_dock_by_id(dockId,"CaptureIQ Shorts",dock.data())) {
         delete dock.data();
@@ -742,3 +781,4 @@ void obs_module_unload(void) {
     removeDock();
     if(curlReady){curl_global_cleanup();curlReady=false;}
 }
+

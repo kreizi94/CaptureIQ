@@ -1,0 +1,272 @@
+#pragma once
+#include "video_canvas.hpp"
+#include <obs-frontend-api.h>
+#include <QDir>
+#include <QFileInfo>
+
+namespace captureiq {
+// A private video-only source, never listed as a user source or mixed into OBS audio.
+// Its layout is the same normalized snapshot used by the preview.
+struct PortraitComposition {
+    std::mutex mutex;
+    VideoCanvas::Snapshot snapshot;
+    clipcore::CanvasSize size{};
+    void replace(VideoCanvas::Snapshot next) {
+        next.size=size;
+        std::vector<VideoCanvas::Source> oldRefs,newRefs;
+        auto visible=[](const auto& layers,auto& out){
+            for(const auto& l:layers) if(l.visible &&
+                std::find(out.begin(),out.end(),l.source)==out.end())out.push_back(l.source);
+        };
+        visible(next.layers,newRefs);
+        {std::lock_guard<std::mutex> lock(mutex);visible(snapshot.layers,oldRefs);}
+        for(auto& s:newRefs)if(std::find(oldRefs.begin(),oldRefs.end(),s)==oldRefs.end())obs_source_inc_showing(s.get());
+        {std::lock_guard<std::mutex> lock(mutex);snapshot=std::move(next);}
+        for(auto& s:oldRefs)if(std::find(newRefs.begin(),newRefs.end(),s)==newRefs.end())obs_source_dec_showing(s.get());
+    }
+    ~PortraitComposition(){replace({});}
+    static void registerType() {
+        static obs_source_info info{};
+        info.id="captureiq_portrait_output";
+        info.type=OBS_SOURCE_TYPE_INPUT;
+        info.output_flags=OBS_SOURCE_VIDEO|OBS_SOURCE_CUSTOM_DRAW|OBS_SOURCE_CAP_DISABLED|OBS_SOURCE_DO_NOT_DUPLICATE;
+        info.get_name=[](void*)->const char*{return "CaptureIQ Shorts composition";};
+        info.create=[](obs_data_t*,obs_source_t*)->void*{return new PortraitComposition;};
+        info.destroy=[](void* data){delete static_cast<PortraitComposition*>(data);};
+        info.get_width=[](void* data)->uint32_t{return static_cast<PortraitComposition*>(data)->size.width;};
+        info.get_height=[](void* data)->uint32_t{return static_cast<PortraitComposition*>(data)->size.height;};
+        info.video_render=[](void* data,gs_effect_t*){
+            auto* self=static_cast<PortraitComposition*>(data);
+            VideoCanvas::Snapshot snapshot;
+            {std::lock_guard<std::mutex> lock(self->mutex);snapshot=self->snapshot;}
+            VideoCanvas::drawSnapshot(snapshot,self->size.width,self->size.height);
+        };
+        obs_register_source(&info);
+    }
+};
+
+class CoupledOutput {
+    struct Slot {
+        obs_output_t* output{};
+        obs_output_t* global{};
+        bool stopping{};
+        QString error;
+        std::atomic_int stopCode{0};
+        std::atomic_bool stopped{false};
+        std::atomic_bool saveRequested{false};
+        bool savingConnected{};
+        static void onSaving(void* param,calldata_t*){static_cast<Slot*>(param)->saveRequested=true;}
+        static void onStop(void* param,calldata_t* data){
+            auto* slot=static_cast<Slot*>(param);
+            slot->stopCode=int(calldata_int(data,"code"));
+            slot->stopped=true;
+        }
+        void release(){
+            if(output){
+                signal_handler_disconnect(obs_output_get_signal_handler(output),"stop",onStop,this);
+                obs_output_release(output);
+            }
+            if(global){
+                if(savingConnected)signal_handler_disconnect(obs_output_get_signal_handler(global),"saving",onSaving,this);
+                obs_output_release(global);
+            }
+            savingConnected=false;saveRequested=false;
+            output=nullptr;global=nullptr;stopping=false;stopped=false;stopCode=0;
+        }
+    };
+    Slot recording_,replay_;
+    obs_canvas_t* canvas_{};
+    obs_source_t* source_{};
+    PortraitComposition* composition_{};
+    clipcore::CanvasSize size_{};
+    static QString str(const char* p){return QString::fromUtf8(p?p:"");}
+    static void set(obs_data_t* data,const char* key,const QString& value){
+        obs_data_set_string(data,key,value.toUtf8().constData());
+    }
+    static obs_data_t* duplicate(obs_data_t* original){
+        auto* result=obs_data_create();
+        if(original){obs_data_apply(result,original);obs_data_release(original);}
+        return result;
+    }
+    void clearCanvas(){
+        if(!canvas_)return;
+        obs_canvas_set_channel(canvas_,0,nullptr);
+        if(composition_)composition_->replace({});
+        if(source_)obs_source_release(source_);
+        obs_canvas_release(canvas_);
+        canvas_=nullptr;source_=nullptr;composition_=nullptr;
+    }
+    bool ensureCanvas(VideoCanvas::Snapshot snapshot){
+        if(canvas_)return true;
+        if(std::none_of(snapshot.layers.begin(),snapshot.layers.end(),[](const auto& l){return l.visible;}))return false;
+        obs_video_info video{};
+        if(!obs_get_video_info(&video))return false;
+        size_=snapshot.size;
+        video.base_width=video.output_width=size_.width;
+        video.base_height=video.output_height=size_.height;
+        canvas_=obs_canvas_create_private("CaptureIQ Shorts",&video,EPHEMERAL);
+        if(!canvas_||!obs_canvas_get_video(canvas_)){clearCanvas();return false;}
+        source_=obs_source_create_private("captureiq_portrait_output","CaptureIQ Shorts composition",nullptr);
+        if(!source_){clearCanvas();return false;}
+        composition_=static_cast<PortraitComposition*>(obs_obj_get_data(source_));
+        if(!composition_){clearCanvas();return false;}
+        composition_->size=size_;
+        composition_->replace(std::move(snapshot));
+        obs_canvas_set_channel(canvas_,0,source_);
+        blog(LOG_INFO,"[CaptureIQ Shorts] Portrait canvas %ux%u @ %u/%u",size_.width,size_.height,video.fps_num,video.fps_den);
+        return true;
+    }
+    bool fail(Slot& slot,const QString& message){
+        slot.error=message;
+        blog(LOG_WARNING,"[CaptureIQ Shorts] %s",message.toUtf8().constData());
+        slot.release();
+        if(!recording_.output&&!replay_.output)clearCanvas();
+        return false;
+    }
+    // Keep CaptureIQ files together with the configured OBS destination, but
+    // isolated so neither OBS nor a split/replay can overwrite the other.
+    static bool configurePath(obs_data_t* data,bool replay){
+        auto directory=str(obs_data_get_string(data,"directory"));
+        const auto path=str(obs_data_get_string(data,"path"));
+        if(!replay&&!path.isEmpty())directory=QFileInfo(path).absolutePath();
+        if(directory.isEmpty())return false;
+        const auto target=QDir(directory).filePath("CaptureIQ Shorts");
+        if(!QDir().mkpath(target))return false;
+        set(data,"directory",target);
+        if(!replay){
+            if(path.isEmpty())return false;
+            const QFileInfo original(path);
+            QString filename=original.fileName();
+            if(filename.isEmpty())return false;
+            QString candidate=QDir(target).filePath(filename);
+            for(int i=1;QFileInfo::exists(candidate);++i){
+                candidate=QDir(target).filePath(original.completeBaseName()+QString("-%1").arg(i)+"."+original.suffix());
+            }
+            set(data,"path",candidate);
+            obs_data_set_bool(data,"allow_overwrite",false);
+        }
+        return true;
+    }
+    bool start(Slot& slot,bool replay,VideoCanvas::Snapshot snapshot){
+        poll(slot);
+        if(slot.output){slot.error="Vorherige Ausgabe wird noch beendet";return false;}
+        slot.error.clear();
+        slot.global=replay?obs_frontend_get_replay_buffer_output():obs_frontend_get_recording_output();
+        if(!slot.global)return fail(slot,"OBS-Ausgabe nicht verfügbar");
+        const auto id=str(obs_output_get_id(slot.global));
+        if((replay&&id!="replay_buffer")||(!replay&&id!="ffmpeg_muxer"&&id!="mp4_output"&&id!="mov_output"))
+            return fail(slot,"OBS-Aufnahmeformat nicht unterstützt: "+id);
+        auto* globalVideo=obs_output_get_video_encoder(slot.global);
+        if(!globalVideo)return fail(slot,"OBS-Videoencoder nicht verfügbar");
+        if(!ensureCanvas(std::move(snapshot)))return fail(slot,"Keine aktive Videoquelle oder Hochformat-Leinwand nicht verfügbar");
+        auto* settings=duplicate(obs_output_get_settings(slot.global));
+        if(!configurePath(settings,replay)){obs_data_release(settings);return fail(slot,"Aufnahmeverzeichnis nicht verfügbar");}
+        auto* name=replay?"CaptureIQ Shorts Replay":"CaptureIQ Shorts Recording";
+        slot.output=obs_output_create(id.toUtf8().constData(),name,settings,nullptr);
+        obs_data_release(settings);
+        if(!slot.output)return fail(slot,"CaptureIQ-Ausgabe konnte nicht erstellt werden");
+        signal_handler_connect(obs_output_get_signal_handler(slot.output),"stop",Slot::onStop,&slot);
+        // Clone the exact active OBS encoder settings rather than mutating the
+        // main encoder, which must keep its horizontal video context.
+        auto& other=replay?recording_:replay_;
+        const bool sameVideo=other.output&&other.global&&!other.stopping&&
+            !obs_output_paused(other.output)&&obs_output_get_video_encoder(other.global)==globalVideo;
+        auto* vs=duplicate(obs_encoder_get_settings(globalVideo));
+        const auto encoderName=QString(name)+" Video";
+        auto* video=sameVideo?obs_encoder_get_ref(obs_output_get_video_encoder(other.output)):
+            obs_video_encoder_create(obs_encoder_get_id(globalVideo),encoderName.toUtf8().constData(),vs,nullptr);
+        obs_data_release(vs);
+        if(!video)return fail(slot,"CaptureIQ-Videoencoder konnte nicht erstellt werden");
+        if(!sameVideo)obs_encoder_set_video(video,obs_canvas_get_video(canvas_));
+        obs_output_set_video_encoder(slot.output,video);
+        obs_encoder_release(video);
+        for(size_t track=0;track<MAX_AUDIO_MIXES;++track){
+            auto* globalAudio=obs_output_get_audio_encoder(slot.global,track);
+            if(!globalAudio)continue;
+            auto* as=duplicate(obs_encoder_get_settings(globalAudio));
+            const auto audioName=QString(name)+QString(" Audio %1").arg(int(track+1));
+            const bool sameAudio=sameVideo&&
+                obs_output_get_audio_encoder(other.global,track)==globalAudio;
+            auto* audio=sameAudio?obs_encoder_get_ref(obs_output_get_audio_encoder(other.output,track)):
+                obs_audio_encoder_create(obs_encoder_get_id(globalAudio),audioName.toUtf8().constData(),as,
+                                         obs_encoder_get_mixer_index(globalAudio),nullptr);
+            obs_data_release(as);
+            if(!audio)return fail(slot,"CaptureIQ-Audioencoder konnte nicht erstellt werden");
+            if(!sameAudio)obs_encoder_set_audio(audio,obs_get_audio());
+            obs_output_set_audio_encoder(slot.output,audio,track);
+            obs_encoder_release(audio);
+        }
+        if(!obs_output_start(slot.output)){
+            const auto error=str(obs_output_get_last_error(slot.output));
+            return fail(slot,error.isEmpty()?QString("CaptureIQ-Ausgabe konnte nicht starten"):error);
+        }
+        if(replay){
+            signal_handler_connect(obs_output_get_signal_handler(slot.global),"saving",Slot::onSaving,&slot);
+            slot.savingConnected=true;
+        }
+        blog(LOG_INFO,"[CaptureIQ Shorts] %s started",name);
+        return true;
+    }
+    static void stop(Slot& slot){
+        if(slot.output&&!slot.stopping){slot.stopping=true;obs_output_stop(slot.output);}
+    }
+    void poll(Slot& slot){
+        if(!slot.output||!slot.stopped.exchange(false))return;
+        const int code=slot.stopCode.load();
+        if(code!=0){
+            slot.error=str(obs_output_get_last_error(slot.output));
+            if(slot.error.isEmpty())slot.error=QString("Ausgabefehler (%1)").arg(code);
+            blog(LOG_WARNING,"[CaptureIQ Shorts] %s",slot.error.toUtf8().constData());
+        }
+        slot.release();
+    }
+    static void shutdownSlot(Slot& slot){
+        if(slot.output){
+            if(obs_output_active(slot.output))obs_output_force_stop(slot.output);
+            slot.release(); // OBS joins its output/muxer teardown before returning.
+        }
+    }
+public:
+    ~CoupledOutput(){shutdown();}
+    void startRecording(VideoCanvas::Snapshot s){start(recording_,false,std::move(s));}
+    void startReplay(VideoCanvas::Snapshot s){start(replay_,true,std::move(s));}
+    void stopRecording(){stop(recording_);}
+    void stopReplay(){stop(replay_);}
+    void pauseRecording(bool pause){
+        if(recording_.output&&obs_output_can_pause(recording_.output)){
+            if(replay_.output&&obs_output_get_video_encoder(recording_.output)==obs_output_get_video_encoder(replay_.output)){
+                blog(LOG_WARNING,"[CaptureIQ Shorts] Cannot pause shared recording/replay encoder");return;
+            }
+            obs_output_pause(recording_.output,pause);
+        }
+    }
+    void saveReplay(){
+        if(!replay_.output||replay_.stopping||!obs_output_active(replay_.output))return;
+        calldata_t data{};
+        if(!proc_handler_call(obs_output_get_proc_handler(replay_.output),"save",&data)){
+            replay_.error="Replay konnte nicht gespeichert werden";
+            blog(LOG_WARNING,"[CaptureIQ Shorts] Replay save procedure unavailable");
+        }
+        calldata_free(&data);
+    }
+    void tick(VideoCanvas::Snapshot snapshot){
+        poll(recording_);poll(replay_);
+        if(replay_.saveRequested.exchange(false))saveReplay();
+        if(!recording_.output&&!replay_.output){clearCanvas();return;}
+        if(composition_)composition_->replace(std::move(snapshot));
+    }
+    bool busy() const{return recording_.output||replay_.output;}
+    bool recording() const{return recording_.output!=nullptr;}
+    bool replaying() const{return replay_.output!=nullptr;}
+    QString status() const {
+        auto label=[](const Slot& s)->QString{
+            if(!s.error.isEmpty())return "Fehler: "+s.error;
+            if(s.stopping)return "Wird beendet";
+            if(s.output&&obs_output_paused(s.output))return "Pausiert";
+            return s.output?"Aktiv":"Inaktiv";
+        };
+        return "Aufnahme: "+label(recording_)+" · Replay: "+label(replay_);
+    }
+    void shutdown(){shutdownSlot(recording_);shutdownSlot(replay_);clearCanvas();}
+};
+}
