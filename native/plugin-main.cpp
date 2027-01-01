@@ -11,6 +11,7 @@
 #include <QStackedWidget>
 #include "video_canvas.hpp"
 #include "coupled_output.hpp"
+#include "live_camera.hpp"
 #include <QLabel>
 #include <QPushButton>
 #include <QTimer>
@@ -52,7 +53,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.9.1-dev"
+#define CAPTUREIQ_VERSION "0.10.0-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -104,11 +105,13 @@ class ShortsDock final : public QWidget {
     VideoCanvas* canvas_{};
     clipcore::SourceSelection& selection(){return selections_[active_];}
     captureiq::CoupledOutput outputs_;
+    captureiq::LiveCamera camera_;
     QTimer* outputTimer_{};
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
     QPushButton* preview_;
     QToolButton* add_{};
+    QToolButton* cameraButton_{};
     bool ready_{};
     bool pending_{};
     std::array<QString,2> savedJson_;
@@ -159,7 +162,7 @@ class ShortsDock final : public QWidget {
     }
     void applyResolutionFor(int mode){
         auto* c=canvases_[mode];
-        if(!c||(mode==Shorts&&outputs_.busy()))return;
+        if(!c||(mode==Shorts?outputs_.busy():camera_.busy()))return;
         auto size=c->canvasSize();
         if(resolutionModes_[mode]==Manual)size=clipcore::portrait_resolution(manualWidths_[mode],manualWidths_[mode]);
         else{
@@ -174,10 +177,10 @@ class ShortsDock final : public QWidget {
         applyResolutionFor(Shorts);applyResolutionFor(Live);
         const auto size=canvas_->canvasSize();
         format_->setText(tr("9:16 · %1 × %2").arg(size.width).arg(size.height));
-        format_->setEnabled(active_!=Shorts||!outputs_.busy());
+        format_->setEnabled(active_==Shorts?!outputs_.busy():!camera_.busy());
     }
     void setResolution(ResolutionMode mode,int width=1080){
-        if(active_==Shorts&&outputs_.busy())return;
+        if(active_==Shorts?outputs_.busy():camera_.busy())return;
         resolutionModes_[active_]=mode;
         if(mode==Manual)manualWidths_[active_]=clipcore::portrait_resolution(width,width).width;
         applyResolution();requestSave();
@@ -297,6 +300,12 @@ class ShortsDock final : public QWidget {
         return name;
     }
     void updateTools(){
+        if(cameraButton_){
+            const QSignalBlocker blocker(cameraButton_);
+            cameraButton_->setChecked(camera_.active());
+            cameraButton_->setEnabled(ready_&&!camera_.stopping());
+            cameraButton_->setToolTip(camera_.active()?tr("Virtuelle Kamera (Live) stoppen"):tr("Virtuelle Kamera (Live) starten"));
+        }
         if(add_)add_->setEnabled(ready_&&std::any_of(selection().inputs().begin(),selection().inputs().end(),
             [this](const auto& x){return !selection().selected(x.uuid);}));
     }
@@ -407,8 +416,8 @@ class ShortsDock final : public QWidget {
     }
     void updateStatus(){
         if(!status_)return;
-        status_->setText(active_==Live?tr("Live · Vorschau (virtuelle Kamera folgt)\nShorts · %1").arg(outputs_.status()):
-                                       tr("Shorts · %1").arg(outputs_.status()));
+        status_->setText(tr("Live · Kamera: %1\nShorts · %2").arg(camera_.status(),outputs_.status()));
+        updateTools();
     }
     void editTransform(const QString& uuid){
         const int row=rowForUuid(uuid),v=videoIndex(row);
@@ -629,6 +638,29 @@ public:
         add_->setToolTip(tr("Quellen hinzufügen"));
         add_->setAccessibleName(tr("Quellen hinzufügen"));
         sourceTools->addWidget(add_);
+        cameraButton_=new QToolButton(sourceTools);
+        cameraButton_->setAutoRaise(true);cameraButton_->setCheckable(true);
+        cameraButton_->setAccessibleName(tr("Virtuelle Kamera (Live)"));
+        auto* mainWindow=static_cast<QWidget*>(obs_frontend_get_main_window());
+        auto cameraIcon=mainWindow->property("cameraIcon").value<QIcon>();
+        if(cameraIcon.isNull())cameraIcon=QIcon(QStringLiteral(":/res/images/sources/camera.svg"));
+        if(cameraIcon.isNull()){
+            cameraButton_->setText(tr("Kamera"));cameraButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        }else{
+            cameraButton_->setIcon(cameraIcon);cameraButton_->setIconSize(QSize(16,16));
+            cameraButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        }
+        sourceTools->addWidget(cameraButton_);
+        connect(cameraButton_,&QToolButton::clicked,this,[this]{
+            if(camera_.busy())camera_.stop();
+            else{
+                applyResolutionFor(Live);
+                if(!camera_.start(canvases_[Live]->snapshot()))
+                    QMessageBox::warning(this,tr("Virtuelle Kamera"),camera_.error());
+            }
+            syncOutputs();
+            if(camera_.busy())outputTimer_->start();
+        });
         layout->addWidget(sourceTools);
         connect(add_,&QToolButton::clicked,this,[this]{showAddPopup();});
         connect(tabs_,&QTabBar::currentChanged,this,[this](int mode){switchLayout(mode);});
@@ -684,6 +716,7 @@ public:
     }
     void requestSave(){
         if(outputs_.busy())outputs_.tick(canvases_[Shorts]->snapshot());
+        if(camera_.busy())camera_.tick(canvases_[Live]->snapshot());
         if(ready_)obs_frontend_save();
     }
     QString serialize(int mode){
@@ -755,7 +788,7 @@ public:
         pending_=false;ready_=true;updateTools();syncExistingOutputs();
     }
     void pauseForCollection(){
-        outputTimer_->stop();outputs_.shutdown();format_->setEnabled(true);
+        outputTimer_->stop();camera_.shutdown();outputs_.shutdown();format_->setEnabled(true);
         if(ready_){
             for(int mode=0;mode<2;++mode)savedJson_[mode]=serialize(mode);
             pending_=true;ready_=false;
@@ -788,10 +821,11 @@ public:
         if(obs_frontend_replay_buffer_active()&&!outputs_.replaying())outputEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
     }
     void syncOutputs(){
+        camera_.tick(canvases_[Live]->snapshot());
         outputs_.tick(canvases_[Shorts]->snapshot());
         updateStatus();
-        format_->setEnabled(active_!=Shorts||!outputs_.busy());
-        if(!outputs_.busy()){outputTimer_->stop();applyResolution();}
+        format_->setEnabled(active_==Shorts?!outputs_.busy():!camera_.busy());
+        if(!outputs_.busy()&&!camera_.busy()){outputTimer_->stop();applyResolution();}
     }
     void outputEvent(obs_frontend_event event){
         switch(event){
@@ -807,14 +841,14 @@ public:
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: outputs_.stopReplay();break;
         case OBS_FRONTEND_EVENT_RECORDING_PAUSED: outputs_.pauseRecording(true);break;
         case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: outputs_.pauseRecording(false);break;
-        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: outputs_.shutdown();break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: camera_.shutdown();outputs_.shutdown();break;
         default:return;
         }
         syncOutputs();
-        if(outputs_.busy())outputTimer_->start();
+        if(outputs_.busy()||camera_.busy())outputTimer_->start();
     }
-    ~ShortsDock() override{outputs_.shutdown();stopUpdateCheck();}
-    void shutdown(){timer_->stop();outputTimer_->stop();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
+    ~ShortsDock() override{camera_.shutdown();outputs_.shutdown();stopUpdateCheck();}
+    void shutdown(){timer_->stop();outputTimer_->stop();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();
@@ -854,6 +888,7 @@ bool obs_module_load(void) {
     if(!curlReady)blog(LOG_WARNING,"[CaptureIQ Shorts] Could not initialize system libcurl");
     blog(LOG_INFO,"[CaptureIQ Shorts] Loaded %s Build %d.%d",CAPTUREIQ_VERSION,CAPTUREIQ_BUILD,CAPTUREIQ_BUILD_ATTEMPT);
     captureiq::PortraitComposition::registerType();
+    captureiq::LiveCamera::registerType();
     dock=new ShortsDock;
     if(!obs_frontend_add_dock_by_id(dockId,"CaptureIQ Shorts",dock.data())) {
         delete dock.data();
