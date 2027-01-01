@@ -48,6 +48,9 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QGroupBox>
+#include <QStyle>
+#include <QFontMetrics>
+#include <QEvent>
 #include <util/config-file.h>
 #include <QMessageBox>
 #ifndef CAPTUREIQ_BUILD
@@ -99,6 +102,34 @@ public:
     }
     QStackedWidget* stack() const { return stack_; }
 };
+// A single-line readout must never increase the dock minimum width or
+// break a unit onto its own line. Very narrow docks elide at the end.
+class CompactFormatLabel final : public QLabel {
+    QString fullText_;
+    void refreshText(){
+        const int room=std::max(0,contentsRect().width());
+        QLabel::setText(fontMetrics().elidedText(fullText_,Qt::ElideRight,room));
+    }
+protected:
+    void resizeEvent(QResizeEvent* event)override{
+        QLabel::resizeEvent(event);refreshText();
+    }
+    void changeEvent(QEvent* event)override{
+        QLabel::changeEvent(event);
+        if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)refreshText();
+    }
+public:
+    explicit CompactFormatLabel(QWidget* parent):QLabel(parent){
+        setWordWrap(false);setMinimumWidth(0);
+        setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        setTextFormat(Qt::PlainText);
+    }
+    void setCompactText(const QString& text,const QString& details){
+        fullText_=text;
+        setAccessibleName(fullText_);
+        setToolTip(details);refreshText();
+    }
+};
 class ShortsDock final : public QWidget {
     static constexpr int Shorts=0,Live=1;
     int active_=Shorts;
@@ -114,7 +145,7 @@ class ShortsDock final : public QWidget {
     QTimer* outputTimer_{};
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
-    QPushButton* preview_;
+    QToolButton* preview_;
     QToolButton* add_{};
     QToolButton* cameraButton_{};
     bool ready_{};
@@ -137,7 +168,7 @@ class ShortsDock final : public QWidget {
     std::array<int,2> manualWidths_{1080,1080};
     std::array<clipcore::FrameRate,2> customFps_{};
     QToolButton* settingsButton_{};
-    QLabel* format_{};
+    CompactFormatLabel* format_{};
     unsigned collectionRevision_{};
     QLabel* status_{};
     QTimer* timer_;
@@ -148,6 +179,9 @@ class ShortsDock final : public QWidget {
     bool updateStopping_{};
     std::future<captureiq::UpdateHttpResult> updateFuture_;
     QString updateTag_;
+    QPointer<QPushButton> manualUpdateButton_;
+    QPointer<QLabel> manualUpdateStatus_;
+    bool manualUpdatePending_{};
     bool dockTabActive_{true};
     static clipcore::CanvasSize recordingSize(const obs_video_info& video){
         uint32_t w=video.output_width,h=video.output_height;
@@ -217,7 +251,8 @@ class ShortsDock final : public QWidget {
         const auto requested=requestedRate(active_);
         const auto rate=requested.valid()?requested:clipcore::divided(global,active_==Shorts?recordingDivisor():1);
         const auto fps=requested.valid()&&!clipcore::frame_divisor(global,requested)?tr("FPS nicht verfügbar"):tr("%1 FPS").arg(fpsText(rate));
-        format_->setText(tr("9:16 · %1 × %2 · %3").arg(size.width).arg(size.height).arg(fps));
+        const auto text=tr("%1 × %2 · %3").arg(size.width).arg(size.height).arg(fps);
+        format_->setCompactText(text,tr("9:16 · %1\nCaptureIQ %2 (Build %3.%4)").arg(text).arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
     }
     void showSettings(){
         if(!ready_||!frontendReady_)return;
@@ -324,8 +359,15 @@ class ShortsDock final : public QWidget {
         }
         pages->setCurrentIndex(active_);
         auto* updates=new QPushButton(tr("Nach Updates suchen"),&dialog);
-        connect(updates,&QPushButton::clicked,&dialog,[this]{checkForUpdate();});
+        manualUpdateButton_=updates;
+        auto* updateStatus=new QLabel(&dialog);
+        updateStatus->setWordWrap(true);updateStatus->setOpenExternalLinks(false);
+        updateStatus->setTextInteractionFlags(Qt::LinksAccessibleByMouse|Qt::LinksAccessibleByKeyboard);
+        updateStatus->hide();manualUpdateStatus_=updateStatus;
+        connect(updates,&QPushButton::clicked,&dialog,[this]{checkForUpdate(true);});
+        connect(updateStatus,&QLabel::linkActivated,&dialog,[this](const QString&){openUpdateInstaller();});
         root->addWidget(updates,0,Qt::AlignLeft);
+        root->addWidget(updateStatus);
         auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
         root->addWidget(buttons);
         connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
@@ -355,20 +397,60 @@ class ShortsDock final : public QWidget {
             }
             applyResolution();requestSave();updateTools();updateStatus();dialog.accept();
         });
-        if(dialog.exec()==QDialog::Accepted)syncExistingOutputs();
+        const bool accepted=dialog.exec()==QDialog::Accepted;
+        manualUpdatePending_=false;
+        manualUpdateButton_=nullptr;manualUpdateStatus_=nullptr;
+        if(accepted)syncExistingOutputs();
+    }
+    void updatePreviewButton(bool on){
+        if(!preview_)return;
+        const auto text=on?tr("Vorschau pausieren"):tr("Vorschau starten");
+        preview_->setToolTip(text);preview_->setAccessibleName(text);
+        // Use OBS's existing theme classes; standard media icons are fallback.
+        const auto icon=QIcon(on?QStringLiteral(":/res/images/media/media_pause.svg"):QStringLiteral(":/res/images/media/media_play.svg"));
+        preview_->setIcon(icon.isNull()?preview_->style()->standardIcon(on?QStyle::SP_MediaPause:QStyle::SP_MediaPlay):icon);
+        preview_->setProperty("class",on?QStringLiteral("icon-media-pause"):QStringLiteral("icon-media-play"));
+        preview_->style()->unpolish(preview_);preview_->style()->polish(preview_);
     }
     void syncPreview() {
         const bool active=preview_->isChecked() && dockTabActive_ && isVisible();
         if(active){stack_->setCurrentWidget(canvas_);canvas_->setPreview(true);}
         else{canvas_->setPreview(false);stack_->setCurrentIndex(0);}
     }
-    void checkForUpdate() {
-        if(updateStopping_||!curlReady||updateFuture_.valid())return;
+    void openUpdateInstaller(){
+        if(updateTag_.isEmpty())return;
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kreizi94/CaptureIQ/releases/download/%1/CaptureIQ-Shorts-macOS-arm64.pkg").arg(updateTag_)));
+    }
+    void finishManualUpdate(const QString& message,bool available=false){
+        if(!manualUpdatePending_)return;
+        manualUpdatePending_=false;
+        if(manualUpdateButton_)manualUpdateButton_->setEnabled(true);
+        if(manualUpdateStatus_){
+            manualUpdateStatus_->setTextFormat(available?Qt::RichText:Qt::PlainText);
+            manualUpdateStatus_->setText(available?QStringLiteral("<a href=\"update\">%1</a>").arg(message.toHtmlEscaped()):message);
+            manualUpdateStatus_->show();
+        }
+    }
+    void checkForUpdate(bool manual=false) {
+        if(manual){
+            manualUpdatePending_=true;
+            if(manualUpdateButton_)manualUpdateButton_->setEnabled(false);
+            if(manualUpdateStatus_){
+                manualUpdateStatus_->setTextFormat(Qt::PlainText);
+                manualUpdateStatus_->setText(tr("Suche nach Updates …"));manualUpdateStatus_->show();
+            }
+        }
+        if(updateStopping_||!curlReady){
+            finishManualUpdate(tr("Updateprüfung derzeit nicht verfügbar."));return;
+        }
+        // A manual click joins an in-flight automatic check instead of
+        // starting a second network request or silently ignoring the user.
+        if(updateFuture_.valid())return;
         updateCancelled_=false;
         try{
             updateFuture_=std::async(std::launch::async,[this]{return captureiq::fetchReleases(updateCancelled_);});
             updateResultTimer_->start();
-        }catch(const std::exception& e){blog(LOG_WARNING,"[CaptureIQ Shorts] Update worker could not start: %s",e.what());updateTimer_->start(120000);}
+        }catch(const std::exception& e){blog(LOG_WARNING,"[CaptureIQ Shorts] Update worker could not start: %s",e.what());updateTimer_->start(120000);finishManualUpdate(tr("Updateprüfung konnte nicht gestartet werden."));}
     }
     void pollUpdateResult() {
         if(updateStopping_||!updateFuture_.valid()||updateFuture_.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
@@ -379,13 +461,14 @@ class ShortsDock final : public QWidget {
         if(!result.ok()){
             blog(LOG_WARNING,"[CaptureIQ Shorts] Version check failed: HTTP %ld, %s",result.status,result.error.c_str());
             updateTimer_->start(result.status==403||result.status==429?1800000:120000);
+            finishManualUpdate(result.status==403||result.status==429?tr("Updateprüfung vorübergehend begrenzt. Bitte später erneut versuchen."):tr("Updateprüfung fehlgeschlagen. Bitte später erneut versuchen."));
             return;
         }
         QJsonParseError error{};
         const auto doc=QJsonDocument::fromJson(QByteArray::fromStdString(result.body),&error);
         if(error.error!=QJsonParseError::NoError||!doc.isArray()){
             blog(LOG_WARNING,"[CaptureIQ Shorts] Invalid GitHub release response");
-            updateTimer_->start(120000);return;
+            updateTimer_->start(120000);finishManualUpdate(tr("Updateprüfung fehlgeschlagen: ungültige Serverantwort."));return;
         }
         static const QRegularExpression tagPattern(QStringLiteral("^macos-dev-([1-9][0-9]*)-([1-9][0-9]*)$"));
         int bestBuild=CAPTUREIQ_BUILD, bestAttempt=CAPTUREIQ_BUILD_ATTEMPT;
@@ -417,6 +500,8 @@ class ShortsDock final : public QWidget {
         }
         updateTag_=bestTag;
         updateLink_->setVisible(!updateTag_.isEmpty());
+        if(updateTag_.isEmpty())finishManualUpdate(tr("CaptureIQ ist auf dem neuesten Stand.")); 
+        else finishManualUpdate(tr("Update verfügbar, jetzt aktualisieren"),true);
 
         blog(LOG_INFO,"[CaptureIQ Shorts] Version check OK; installed %s Build %d.%d; %s",
              CAPTUREIQ_VERSION,CAPTUREIQ_BUILD,CAPTUREIQ_BUILD_ATTEMPT,
@@ -695,13 +780,13 @@ public:
         tabs_->setCurrentIndex(Shorts);
         layout->addWidget(tabs_);
         auto* header=new QHBoxLayout;
-        format_=new QLabel(tr("9:16 · 1080 × 1920"),this);
-        format_->setWordWrap(true);
-        format_->setToolTip(tr("CaptureIQ %1 (Build %2.%3)").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
-        header->addWidget(format_);
-        header->addStretch();
-        preview_=new QPushButton(tr("Vorschau starten"),this);
-        preview_->setCheckable(true);
+        format_=new CompactFormatLabel(this);
+        format_->setCompactText(tr("1080 × 1920"),tr("9:16 · CaptureIQ %1").arg(QStringLiteral(CAPTUREIQ_VERSION)));
+        header->addWidget(format_,1);
+        preview_=new QToolButton(this);
+        preview_->setCheckable(true);preview_->setAutoRaise(true);
+        preview_->setIconSize(QSize(16,16));preview_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        updatePreviewButton(false);
         header->addWidget(preview_);
         layout->addLayout(header);
         updateLink_=new QLabel(this);
@@ -712,10 +797,7 @@ public:
         updateLink_->setWordWrap(true);
         updateLink_->hide();
         layout->addWidget(updateLink_);
-        connect(updateLink_,&QLabel::linkActivated,this,[this](const QString&){
-            if(updateTag_.isEmpty())return;
-            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kreizi94/CaptureIQ/releases/download/%1/CaptureIQ-Shorts-macOS-arm64.pkg").arg(updateTag_)));
-        });
+        connect(updateLink_,&QLabel::linkActivated,this,[this](const QString&){openUpdateInstaller();});
         updateResultTimer_=new QTimer(this);
         updateResultTimer_->setInterval(100);
         connect(updateResultTimer_,&QTimer::timeout,this,[this]{pollUpdateResult();});
@@ -873,9 +955,8 @@ public:
         connect(tabs_,&QTabBar::currentChanged,this,[this](int mode){switchLayout(mode);});
         status_=new QLabel(tr("Aufnahme: Inaktiv · Replay: Inaktiv"),this);
         status_->setWordWrap(true);status_->setToolTip(tr("Aufnahme und Replay können automatisch, manuell oder deaktiviert sein. Audio stammt aus den OBS-Aufnahmespuren."));layout->addWidget(status_);
-        connect(preview_,&QPushButton::toggled,this,[this](bool on){
-            syncPreview();
-            preview_->setText(on?tr("Vorschau pausieren"):tr("Vorschau starten"));
+        connect(preview_,&QToolButton::toggled,this,[this](bool on){
+            updatePreviewButton(on);syncPreview();
         });
         timer_=new QTimer(this);timer_->setInterval(1500);
         connect(timer_,&QTimer::timeout,this,[this]{refresh();});
