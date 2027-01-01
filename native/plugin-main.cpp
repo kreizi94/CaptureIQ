@@ -57,7 +57,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.10.0-dev"
+#define CAPTUREIQ_VERSION "0.10.1-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -188,15 +188,11 @@ class ShortsDock final : public QWidget {
         if(!obs_get_video_info(&video))return {};
         return {video.fps_num,video.fps_den};
     }
-    static uint32_t recordingDivisor(){
-        uint32_t divisor=1;
-        auto* output=obs_frontend_get_recording_output();
-        if(output){
-            if(auto* encoder=obs_output_get_video_encoder(output))
-                divisor=std::max(1u,obs_encoder_get_frame_rate_divisor(encoder));
-            obs_output_release(output);
-        }
-        return divisor;
+    uint32_t recordingDivisor()const{
+        // During obs_module_load the frontend output handler does not exist yet.
+        // Never query its recording/replay output just to render a UI label.
+        // The coupled output remembers the divisor once a real output starts.
+        return outputs_.displayFrameRateDivisor();
     }
     clipcore::FrameRate requestedRate(int mode)const{
         return resolutionModes_[mode]==Manual?customFps_[mode]:clipcore::FrameRate{};
