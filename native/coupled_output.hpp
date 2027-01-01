@@ -11,19 +11,17 @@ namespace captureiq {
 // Its layout is the same normalized snapshot used by the preview.
 struct PortraitComposition {
     std::mutex mutex;
-    VideoCanvas::SnapshotPtr snapshot;
+    VideoCanvas::Snapshot snapshot;
     clipcore::CanvasSize size{};
-    void replace(VideoCanvas::SnapshotPtr next) {
+    void replace(VideoCanvas::Snapshot next) {
+        next.size=size;
         std::vector<VideoCanvas::Source> oldRefs,newRefs;
         auto visible=[](const auto& layers,auto& out){
             for(const auto& l:layers) if(l.visible &&
                 std::find(out.begin(),out.end(),l.source)==out.end())out.push_back(l.source);
         };
-        {std::lock_guard<std::mutex> lock(mutex);
-            if(snapshot==next)return;
-            if(snapshot)visible(snapshot->layers,oldRefs);
-        }
-        if(next)visible(next->layers,newRefs);
+        visible(next.layers,newRefs);
+        {std::lock_guard<std::mutex> lock(mutex);visible(snapshot.layers,oldRefs);}
         for(auto& s:newRefs)if(std::find(oldRefs.begin(),oldRefs.end(),s)==oldRefs.end())obs_source_inc_showing(s.get());
         {std::lock_guard<std::mutex> lock(mutex);snapshot=std::move(next);}
         for(auto& s:oldRefs)if(std::find(newRefs.begin(),newRefs.end(),s)==newRefs.end())obs_source_dec_showing(s.get());
@@ -41,9 +39,10 @@ struct PortraitComposition {
         info.get_height=[](void* data)->uint32_t{return static_cast<PortraitComposition*>(data)->size.height;};
         info.video_render=[](void* data,gs_effect_t*){
             auto* self=static_cast<PortraitComposition*>(data);
-            VideoCanvas::SnapshotPtr snapshot;
+            VideoCanvas::Snapshot snapshot;
             {std::lock_guard<std::mutex> lock(self->mutex);snapshot=self->snapshot;}
-            if(snapshot)VideoCanvas::drawSnapshot(*snapshot,self->size,self->size.width,self->size.height);
+            VideoCanvas::drawSnapshot(snapshot,self->size.width,self->size.height);
+            if(snapshot.previewReuse)snapshot.previewReuse->mark(obs_get_video_frame_time(),gs_get_render_target());
         };
         obs_register_source(&info);
     }
@@ -102,12 +101,12 @@ class CoupledOutput {
         obs_canvas_release(canvas_);
         canvas_=nullptr;source_=nullptr;composition_=nullptr;
     }
-    bool ensureCanvas(VideoCanvas::SnapshotPtr snapshot){
+    bool ensureCanvas(VideoCanvas::Snapshot snapshot){
         if(canvas_)return true;
-        if(!snapshot||std::none_of(snapshot->layers.begin(),snapshot->layers.end(),[](const auto& l){return l.visible;}))return false;
+        if(std::none_of(snapshot.layers.begin(),snapshot.layers.end(),[](const auto& l){return l.visible;}))return false;
         obs_video_info video{};
         if(!obs_get_video_info(&video))return false;
-        size_=snapshot->size;
+        size_=snapshot.size;
         video.base_width=video.output_width=size_.width;
         video.base_height=video.output_height=size_.height;
         canvas_=obs_canvas_create_private("CaptureIQ Shorts",&video,EPHEMERAL);
@@ -153,7 +152,7 @@ class CoupledOutput {
         }
         return true;
     }
-    bool start(Slot& slot,bool replay,VideoCanvas::SnapshotPtr snapshot,clipcore::FrameRate requested){
+    bool start(Slot& slot,bool replay,VideoCanvas::Snapshot snapshot,clipcore::FrameRate requested){
         poll(slot);
         if(slot.output){slot.error="Vorherige Ausgabe wird noch beendet";return false;}
         slot.error.clear();
@@ -226,7 +225,7 @@ class CoupledOutput {
         blog(LOG_INFO,"[CaptureIQ Shorts] %s started",name);
         return true;
     }
-    bool startManual(Slot& slot,bool replay,VideoCanvas::SnapshotPtr snapshot,clipcore::FrameRate requested){
+    bool startManual(Slot& slot,bool replay,VideoCanvas::Snapshot snapshot,clipcore::FrameRate requested){
         poll(slot);
         if(slot.output){slot.error="Vorherige Ausgabe wird noch beendet";return false;}
         slot.error.clear();
@@ -301,10 +300,10 @@ class CoupledOutput {
     }
 public:
     ~CoupledOutput(){shutdown();}
-    void startRecording(VideoCanvas::SnapshotPtr s,clipcore::FrameRate fps={}){start(recording_,false,std::move(s),fps);}
-    void startReplay(VideoCanvas::SnapshotPtr s,clipcore::FrameRate fps={}){start(replay_,true,std::move(s),fps);}
-    bool startManualRecording(VideoCanvas::SnapshotPtr s,clipcore::FrameRate fps={}){return startManual(recording_,false,std::move(s),fps);}
-    bool startManualReplay(VideoCanvas::SnapshotPtr s,clipcore::FrameRate fps={}){return startManual(replay_,true,std::move(s),fps);}
+    void startRecording(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){start(recording_,false,std::move(s),fps);}
+    void startReplay(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){start(replay_,true,std::move(s),fps);}
+    bool startManualRecording(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){return startManual(recording_,false,std::move(s),fps);}
+    bool startManualReplay(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){return startManual(replay_,true,std::move(s),fps);}
     bool recordingStopping()const{return recording_.stopping;}
     bool replayStopping()const{return replay_.stopping;}
     QString recordingError()const{return recording_.error;}
@@ -328,7 +327,7 @@ public:
         }
         calldata_free(&data);
     }
-    void tick(VideoCanvas::SnapshotPtr snapshot){
+    void tick(VideoCanvas::Snapshot snapshot){
         poll(recording_);poll(replay_);
         if(replay_.saveRequested.exchange(false))saveReplay();
         if(!recording_.output&&!replay_.output){clearCanvas();return;}
