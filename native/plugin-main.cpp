@@ -44,7 +44,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.7.3-dev"
+#define CAPTUREIQ_VERSION "0.7.4-dev"
 #endif
 #include "../src/source_selection.hpp"
 

@@ -1,4 +1,5 @@
 #include "../src/layout_geometry.hpp"
+#include "../src/preview_timing.hpp"
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -92,5 +93,23 @@ int main() {
     auto n=nudge_transform(t,1,-10,qhd);
     assert(std::abs((n.rect.x-t.rect.x)*qhd.width-1)<1e-8);
     assert(std::abs((n.rect.y-t.rect.y)*qhd.height+10)<1e-8);
-    std::cout<<"Layout geometry tests passed\n";
+    PreviewFrameGate gate;
+    // 60fps exact cadence: every distinct OBS tick accepted, extras ignored.
+    for(uint64_t i=0;i<600;++i){
+        const auto stamp=1000000000ULL+i*(1000000000ULL/60);
+        assert(gate.accept(stamp));
+        assert(!gate.accept(stamp)); // separate OBS video mix, same tick
+    }
+    gate.reset();
+    for(uint64_t i=0;i<60;++i)assert(gate.accept(i*(1000000000ULL/30)));
+    gate.reset();
+    int accepted=0;
+    for(uint64_t i=0;i<1200;++i)if(gate.accept(i*(1000000000ULL/120)))++accepted;
+    assert(accepted>=599&&accepted<=601);
+    gate.reset();accepted=0;
+    for(uint64_t i=0;i<750;++i)if(gate.accept(i*(1000000000ULL/75)))++accepted;
+    assert(accepted>=599&&accepted<=601);
+    assert(gate.accept(1)); // new render clock after profile/video reset
+    assert(!gate.accept(1));
+    std::cout<<"Layout geometry and preview timing tests passed\n";
 }
