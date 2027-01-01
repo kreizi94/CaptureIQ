@@ -46,6 +46,10 @@ jobs:
         run: |
           xcrun clang++ -std=c++17 tests/layer_order_test.cpp -o "$RUNNER_TEMP/captureiq-layer-order-test"
           "$RUNNER_TEMP/captureiq-layer-order-test"
+      - name: Test snapshot reuse and performance monitor
+        run: |
+          xcrun clang++ -std=c++17 tests/performance_test.cpp -o "$RUNNER_TEMP/captureiq-performance-test"
+          "$RUNNER_TEMP/captureiq-performance-test"
       - name: Verify TLS transport with system libcurl
         shell: bash
         run: |
