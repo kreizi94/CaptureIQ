@@ -3,7 +3,10 @@
 #include <QWidget>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QComboBox>
+#include <QTabBar>
+#include <QLineEdit>
+#include <QAbstractItemModel>
+#include "source_list.hpp"
 #include <QListWidget>
 #include <QStackedWidget>
 #include "video_canvas.hpp"
@@ -45,7 +48,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.8.0-dev"
+#define CAPTUREIQ_VERSION "0.9.0-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -87,26 +90,32 @@ public:
     QStackedWidget* stack() const { return stack_; }
 };
 class ShortsDock final : public QWidget {
-    clipcore::SourceSelection selection_;
-    VideoCanvas* canvas_;
+    static constexpr int Shorts=0,Live=1;
+    int active_=Shorts;
+    std::array<clipcore::SourceSelection,2> selections_;
+    std::array<VideoCanvas*,2> canvases_{};
+    std::array<captureiq::SourceList*,2> lists_{};
+    QStackedWidget* listStack_{};
+    QTabBar* tabs_{};
+    VideoCanvas* canvas_{};
+    clipcore::SourceSelection& selection(){return selections_[active_];}
     captureiq::CoupledOutput outputs_;
     QTimer* outputTimer_{};
     QStackedWidget* stack_;
-    QComboBox* available_;
-    QListWidget* layers_;
+    captureiq::SourceList* layers_{};
     QPushButton* preview_;
-    QPushButton* add_;
+    QPushButton* add_{};
     bool ready_{};
     bool pending_{};
-    QString savedJson_;
-    static constexpr const char* layoutKey="captureiq_shorts_layout_v1";
-    static constexpr const char* resolutionKey="captureiq_shorts_resolution_mode";
-    static constexpr const char* widthKey="captureiq_shorts_resolution_width";
+    std::array<QString,2> savedJson_;
+    static constexpr const char* layoutKeys[2]={"captureiq_shorts_layout_v1","captureiq_live_layout_v1"};
+    static constexpr const char* resolutionKeys[2]={"captureiq_shorts_resolution_mode","captureiq_live_resolution_mode"};
+    static constexpr const char* widthKeys[2]={"captureiq_shorts_resolution_width","captureiq_live_resolution_width"};
     enum ResolutionMode { Recording=0,Base=1,Manual=2 };
-    ResolutionMode resolutionMode_{Recording};
-    int manualWidth_{1080};
+    std::array<ResolutionMode,2> resolutionModes_{Recording,Manual};
+    std::array<int,2> manualWidths_{1080,1080};
     QToolButton* format_{};
-    QLabel* status_;
+    QLabel* status_{};
     QTimer* timer_;
     QLabel* updateLink_{};
     QTimer* updateTimer_{};
@@ -144,22 +153,29 @@ class ShortsDock final : public QWidget {
         }
         return clipcore::portrait_resolution(w,h);
     }
-    void applyResolution(){
-        if(!format_||!canvas_||outputs_.busy())return;
-        auto size=canvas_->canvasSize();
-        if(resolutionMode_==Manual)size=clipcore::portrait_resolution(manualWidth_,manualWidth_);
+    void applyResolutionFor(int mode){
+        auto* c=canvases_[mode];
+        if(!c||(mode==Shorts&&outputs_.busy()))return;
+        auto size=c->canvasSize();
+        if(resolutionModes_[mode]==Manual)size=clipcore::portrait_resolution(manualWidths_[mode],manualWidths_[mode]);
         else{
             obs_video_info video{};
             if(obs_get_video_info(&video))
-                size=resolutionMode_==Base?clipcore::portrait_resolution(video.base_width,video.base_height):recordingSize(video);
+                size=resolutionModes_[mode]==Base?clipcore::portrait_resolution(video.base_width,video.base_height):recordingSize(video);
         }
-        canvas_->setCanvasSize(size);
-        const auto label=tr("9:16 · %1 × %2").arg(size.width).arg(size.height);
-        if(format_->text()!=label)format_->setText(label);
+        c->setCanvasSize(size);
+    }
+    void applyResolution(){
+        if(!format_||!canvas_)return;
+        applyResolutionFor(Shorts);applyResolutionFor(Live);
+        const auto size=canvas_->canvasSize();
+        format_->setText(tr("9:16 · %1 × %2").arg(size.width).arg(size.height));
+        format_->setEnabled(active_!=Shorts||!outputs_.busy());
     }
     void setResolution(ResolutionMode mode,int width=1080){
-        resolutionMode_=mode;
-        if(mode==Manual)manualWidth_=clipcore::portrait_resolution(width,width).width;
+        if(active_==Shorts&&outputs_.busy())return;
+        resolutionModes_[active_]=mode;
+        if(mode==Manual)manualWidths_[active_]=clipcore::portrait_resolution(width,width).width;
         applyResolution();requestSave();
     }
     void populateResolutionMenu(QMenu* menu){
@@ -167,7 +183,7 @@ class ShortsDock final : public QWidget {
         auto add=[&](const QString& name,ResolutionMode mode,int width=1080){
             auto* action=menu->addAction(name);
             action->setCheckable(true);
-            action->setChecked(resolutionMode_==mode&&(mode!=Manual||manualWidth_==width));
+            action->setChecked(resolutionModes_[active_]==mode&&(mode!=Manual||manualWidths_[active_]==width));
             connect(action,&QAction::triggered,this,[this,mode,width]{setResolution(mode,width);});
         };
         add(tr("OBS-Aufnahme übernehmen (automatisch)"),Recording);
@@ -177,7 +193,7 @@ class ShortsDock final : public QWidget {
             add(tr("%1 × %2").arg(width).arg(width/9*16),Manual,width);
         auto* custom=menu->addAction(tr("Eigene Auflösung…"));
         custom->setCheckable(true);
-        custom->setChecked(resolutionMode_==Manual&&manualWidth_!=720&&manualWidth_!=1080&&manualWidth_!=1440&&manualWidth_!=2160);
+        custom->setChecked(resolutionModes_[active_]==Manual&&manualWidths_[active_]!=720&&manualWidths_[active_]!=1080&&manualWidths_[active_]!=1440&&manualWidths_[active_]!=2160);
         connect(custom,&QAction::triggered,this,[this]{
             bool ok=false;
             const int w=QInputDialog::getInt(this,tr("Eigene Hochformat-Auflösung"),
@@ -187,7 +203,7 @@ class ShortsDock final : public QWidget {
     }
     void syncPreview() {
         const bool active=preview_->isChecked() && dockTabActive_ && isVisible();
-        if(active){stack_->setCurrentIndex(1);canvas_->setPreview(true);}
+        if(active){stack_->setCurrentWidget(canvas_);canvas_->setPreview(true);}
         else{canvas_->setPreview(false);stack_->setCurrentIndex(0);}
     }
     void checkForUpdate() {
@@ -258,47 +274,137 @@ class ShortsDock final : public QWidget {
         if(updateResultTimer_)updateResultTimer_->stop();
         if(updateFuture_.valid())updateFuture_.wait();
     }
-    static constexpr int videoRole=Qt::UserRole+1;
-    bool isVideo(int row) const {
-        return row>=0 && row<layers_->count() && layers_->item(row)->data(videoRole).toBool();
+    static constexpr int videoRole=captureiq::videoRole;
+    static bool isVideo(QListWidget* list,int row) {
+        return row>=0 && row<list->count() && list->item(row)->data(videoRole).toBool();
     }
-    int videoIndex(int row) const {
-        if(!isVideo(row))return -1;
-        int n=0;
-        for(int i=0;i<row;++i)if(isVideo(i))++n;
-        return n;
+    bool isVideo(int row) const{return isVideo(layers_,row);}
+    static int videoIndex(QListWidget* list,int row) {
+        return clipcore::video_index(list->count(),row,[&](int i){return isVideo(list,i);});
     }
+    int videoIndex(int row) const{return videoIndex(layers_,row);}
     int rowForVideo(int index) const {
-        if(index<0)return -1;
-        for(int i=0;i<layers_->count();++i)if(isVideo(i)&&index--==0)return i;
-        return -1;
+        return clipcore::video_row(layers_->count(),index,[this](int i){return isVideo(i);});
     }
     QString label(const clipcore::Input& x) const {
         auto name=QString::fromStdString(x.name);
         if(x.kind=="group")name+=tr(" (Gruppe)");
-        else if(!x.video)name+=tr(" (Audio)");
+        else if(!x.video)name+=tr(" (Audio · OBS)");
         return name;
     }
-    void updateTools(){add_->setEnabled(available_->currentIndex()>=0);}
+    void updateTools(){
+        if(add_)add_->setEnabled(ready_&&std::any_of(selection().inputs().begin(),selection().inputs().end(),
+            [this](const auto& x){return !selection().selected(x.uuid);}));
+    }
     int rowForUuid(const QString& uuid)const{
         for(int i=0;i<layers_->count();++i)if(layers_->item(i)->data(Qt::UserRole).toString()==uuid)return i;
         return -1;
     }
-    void refreshLayerLabel(int row){
-        if(row<0||row>=layers_->count())return;
-        const QSignalBlocker blocker(layers_);
-        auto* item=layers_->item(row);
+    void refreshLayerLabelFor(int mode,int row){
+        auto* list=lists_[mode];auto* c=canvases_[mode];
+        if(row<0||row>=list->count())return;
+        const QSignalBlocker blocker(list);
+        auto* item=list->item(row);
         const auto id=item->data(Qt::UserRole).toString().toStdString();
-        for(const auto& x:selection_.inputs())if(x.uuid==id){
-            auto name=label(x);const int v=videoIndex(row);
+        for(const auto& x:selections_[mode].inputs())if(x.uuid==id){
+            const int v=videoIndex(list,row);
             if(v>=0){
-                item->setFlags(item->flags()|Qt::ItemIsUserCheckable);
-                item->setCheckState(canvas_->layerVisible(v)?Qt::Checked:Qt::Unchecked);
-                item->setToolTip(tr("Sichtbarkeit umschalten · Doppelklick: Position & Größe"));
-                if(canvas_->layerLocked(v))name+=tr(" · gesperrt");
-            }
-            item->setText(name);break;
+                item->setData(captureiq::visibleRole,c->layerVisible(v));
+                item->setData(captureiq::lockedRole,c->layerLocked(v));
+                item->setToolTip(tr("Auge: Sichtbarkeit · Schloss: Position und Größe sperren · Ziehen: Ebenenreihenfolge"));
+            }else item->setToolTip(tr("Audio wird aus dem globalen OBS-Audiomix übernommen; diese Zeile steuert keine Audioaufnahme."));
+            item->setText(label(x));break;
         }
+        list->viewport()->update();
+    }
+    void refreshLayerLabel(int row){refreshLayerLabelFor(active_,row);}
+    void addSource(int mode,const clipcore::Input& input,const QJsonObject& saved={}){
+        auto* c=canvases_[mode];auto* list=lists_[mode];
+        auto& sel=selections_[mode];
+        if(sel.selected(input.uuid))return;
+        const auto uuid=QString::fromStdString(input.uuid);
+        if(input.video&&!c->add(uuid))return;
+        if(!sel.set(input.uuid,true)){if(input.video)c->remove(c->count()-1);return;}
+        auto* item=new QListWidgetItem(label(input));
+        item->setData(Qt::UserRole,uuid);
+        item->setData(videoRole,input.video);
+        item->setFlags((item->flags()|Qt::ItemIsDragEnabled)&~(Qt::ItemIsDropEnabled|Qt::ItemIsUserCheckable));
+        const QSignalBlocker blocker(list);
+        list->insertItem(0,item);
+        if(input.video){
+            const auto v=c->count()-1;
+            const auto values=saved.value("transform").toArray();
+            if(values.size()==8&&std::all_of(values.begin(),values.end(),[](const auto& val){return val.isDouble();})){
+                clipcore::Transform t{{values[0].toDouble(),values[1].toDouble(),values[2].toDouble(),values[3].toDouble()},
+                    {values[4].toDouble(),values[5].toDouble(),values[6].toDouble(),values[7].toDouble()},saved.value("stretch").toBool(false)};
+                c->setTransform(v,t);
+            }
+            c->setLayerVisible(v,saved.value("visible").toBool(true));
+            c->setLayerLocked(v,saved.value("locked").toBool(false));
+        }
+        refreshLayerLabelFor(mode,0);
+        list->setCurrentRow(0);c->select(videoIndex(list,0));
+    }
+    void showAddPopup(){
+        refresh();
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Quellen hinzufügen · %1").arg(active_==Shorts?tr("Shorts"):tr("Live")));
+        dialog.resize(350,340);
+        QVBoxLayout layout(&dialog);
+        QLineEdit search(&dialog);search.setPlaceholderText(tr("Quellen suchen"));layout.addWidget(&search);
+        QListWidget choices(&dialog);choices.setSelectionMode(QAbstractItemView::MultiSelection);
+        choices.setToolTip(tr("Quellen anklicken – Mehrfachauswahl möglich."));layout.addWidget(&choices);
+        const int mode=active_;
+        for(const auto& x:selections_[mode].inputs()){
+            if(selections_[mode].selected(x.uuid))continue;
+            auto* item=new QListWidgetItem(label(x),&choices);
+            item->setData(Qt::UserRole,QString::fromStdString(x.uuid));
+
+        }
+        connect(&search,&QLineEdit::textChanged,&dialog,[&](const QString& text){
+            for(int i=0;i<choices.count();++i)choices.item(i)->setHidden(!choices.item(i)->text().contains(text,Qt::CaseInsensitive));
+        });
+        QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+        buttons.button(QDialogButtonBox::Ok)->setText(tr("Hinzufügen"));
+        buttons.button(QDialogButtonBox::Ok)->setEnabled(false);
+        layout.addWidget(&buttons);
+        connect(&choices,&QListWidget::itemSelectionChanged,&dialog,[&]{
+            buttons.button(QDialogButtonBox::Ok)->setEnabled(!choices.selectedItems().isEmpty());
+        });
+        connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+        connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        if(dialog.exec()!=QDialog::Accepted||!ready_)return;
+        for(int i=0;i<choices.count();++i){
+            auto* item=choices.item(i);if(!item->isSelected())continue;
+            auto id=item->data(Qt::UserRole).toString().toStdString();
+            const auto& inputs=selections_[mode].inputs();
+            auto it=std::find_if(inputs.begin(),inputs.end(),[&](const auto& x){return x.uuid==id;});
+            if(it!=inputs.end())addSource(mode,*it);
+        }
+        updateTools();requestSave();
+    }
+    void syncOrder(int mode){
+        auto* list=lists_[mode];auto* c=canvases_[mode];
+        std::vector<QString> order;
+        for(int i=list->count()-1;i>=0;--i)if(isVideo(list,i))order.push_back(list->item(i)->data(Qt::UserRole).toString());
+        if(!c->reorder(order)){
+            blog(LOG_WARNING,"[CaptureIQ] Ignoring invalid source order");
+            return;
+        }
+        c->select(videoIndex(list,list->currentRow()));
+        requestSave();
+    }
+    void switchLayout(int mode){
+        if(mode<0||mode>1||mode==active_)return;
+        canvas_->setPreview(false);
+        active_=mode;canvas_=canvases_[mode];layers_=lists_[mode];
+        listStack_->setCurrentWidget(layers_);
+        applyResolution();syncPreview();updateTools();updateStatus();
+    }
+    void updateStatus(){
+        if(!status_)return;
+        status_->setText(active_==Live?tr("Live · Vorschau (virtuelle Kamera folgt)\nShorts · %1").arg(outputs_.status()):
+                                       tr("Shorts · %1").arg(outputs_.status()));
     }
     void editTransform(const QString& uuid){
         const int row=rowForUuid(uuid),v=videoIndex(row);
@@ -402,24 +508,17 @@ class ShortsDock final : public QWidget {
         else return;
         canvas_->setTransform(index,t);requestSave();
     }
-    void updatePicker(){
-        const QString previous=available_->currentData().toString();
-        QSignalBlocker blocker(available_);
-        available_->clear();
-        for(const auto& x:selection_.inputs()){
-            if(selection_.selected(x.uuid))continue;
-            available_->addItem(label(x),QString::fromStdString(x.uuid));
-            available_->setItemData(available_->count()-1,x.video,videoRole);
-        }
-        const int index=available_->findData(previous);
-        if(index>=0)available_->setCurrentIndex(index);
-        updateTools();
-    }
+    void updatePicker(){updateTools();}
 public:
     ShortsDock() {
         auto* layout=new QVBoxLayout(this);
         layout->setContentsMargins(6,6,6,6);
         layout->setSpacing(6);
+        tabs_=new QTabBar(this);
+        tabs_->setExpanding(true);tabs_->setDrawBase(false);
+        tabs_->addTab(tr("Shorts"));tabs_->addTab(tr("Live"));
+        tabs_->setCurrentIndex(Shorts);
+        layout->addWidget(tabs_);
         auto* header=new QHBoxLayout;
         format_=new QToolButton(this);
         format_->setText(tr("9:16 · 1080 × 1920"));
@@ -467,69 +566,53 @@ public:
         paused->setMinimumSize(1,1);
         paused->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
         stack_->addWidget(paused);
-        canvas_=new VideoCanvas(stack_);
-        stack_->addWidget(canvas_);
-        applyResolution();
-        stack_->setCurrentIndex(0);
+        for(int mode=0;mode<2;++mode){
+            canvases_[mode]=new VideoCanvas(stack_);
+            stack_->addWidget(canvases_[mode]);
+            canvases_[mode]->setToolTip(tr("Ziehen: verschieben · Griffe: skalieren · Option: zuschneiden · Shift: frei skalieren · Rechtsklick: bearbeiten"));
+        }
+        canvas_=canvases_[Shorts];applyResolution();stack_->setCurrentIndex(0);
         layout->addWidget(portrait,1);
-        auto* addRow=new QHBoxLayout;
-        available_=new QComboBox(this);
-        available_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-        available_->setMinimumContentsLength(8);
-        available_->setPlaceholderText(tr("Quelle hinzufügen"));
-        add_=new QPushButton(tr("Hinzufügen"),this);
-        addRow->addWidget(available_,1);addRow->addWidget(add_);
-        layout->addLayout(addRow);
-        layers_=new QListWidget(this);
-        layers_->setMaximumHeight(100);
-        layers_->setMinimumHeight(55);
-        layout->addWidget(layers_);
-        canvas_->setToolTip(tr("Ziehen: verschieben & einrasten · Cmd: ohne Einrasten · Griffe: skalieren · Option: zuschneiden · Shift: frei skalieren · Pfeiltasten: 1 px, Shift: 10 px · Rechtsklick: bearbeiten"));
-        layers_->setToolTip(tr("Untere Einträge liegen vor oberen · Doppelklick: Position & Größe"));
-        connect(layers_,&QListWidget::itemChanged,this,[this](QListWidgetItem* item){
-            const int v=videoIndex(layers_->row(item));
-            if(v<0)return;
-            const bool visible=item->checkState()==Qt::Checked;
-            if(canvas_->layerVisible(v)!=visible){canvas_->setLayerVisible(v,visible);requestSave();}
-        });
-        connect(layers_,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem* item){
-            editTransform(item->data(Qt::UserRole).toString());
-        });
-        layers_->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(layers_,&QListWidget::customContextMenuRequested,this,[this](const QPoint& pos){
-            if(auto* item=layers_->itemAt(pos))showLayerMenu(layers_->row(item),layers_->viewport()->mapToGlobal(pos));
-        });
-        canvas_->setContextHandler([this](int i,QPoint pos){showLayerMenu(rowForVideo(i),pos);});
+        listStack_=new QStackedWidget(this);
+        listStack_->setMinimumHeight(75);listStack_->setMaximumHeight(160);
+        layout->addWidget(listStack_);
+        for(int mode=0;mode<2;++mode){
+            auto* list=new captureiq::SourceList(listStack_);
+            lists_[mode]=list;listStack_->addWidget(list);
+            auto* c=canvases_[mode];
+            list->setToolTip(tr("Obere Quellen liegen vor unteren. Ziehen zum Anordnen. Doppelklick: Position & Größe."));
+            list->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(list,&QListWidget::itemDoubleClicked,this,[this,mode](QListWidgetItem* item){
+                if(active_==mode)editTransform(item->data(Qt::UserRole).toString());
+            });
+            connect(list,&QListWidget::customContextMenuRequested,this,[this,mode,list](const QPoint& pos){
+                if(active_==mode)if(auto* item=list->itemAt(pos))showLayerMenu(list->row(item),list->viewport()->mapToGlobal(pos));
+            });
+            list->toggle=[this,mode,c,list](int row,bool lock){
+                const int v=videoIndex(list,row);if(v<0)return;
+                if(lock)c->setLayerLocked(v,!c->layerLocked(v));else c->setLayerVisible(v,!c->layerVisible(v));
+                c->update();refreshLayerLabelFor(mode,row);requestSave();
+            };
+            list->reordered=[this,mode]{syncOrder(mode);};
+            connect(list,&QListWidget::currentRowChanged,this,[this,c,list](int row){c->select(videoIndex(list,row));});
+            c->setContextHandler([this,mode](int i,QPoint pos){if(active_==mode)showLayerMenu(rowForVideo(i),pos);});
+            c->setSelectionHandler([this,mode,list](int i){if(active_==mode)list->setCurrentRow(rowForVideo(i));});
+            c->setChangedHandler([this]{requestSave();});
+        }
+        layers_=lists_[Shorts];
+        auto* sourceTools=new QHBoxLayout;
+        add_=new QPushButton(QStringLiteral("+"),this);
+        add_->setFixedWidth(32);add_->setToolTip(tr("Quellen hinzufügen"));
+        sourceTools->addWidget(add_);sourceTools->addStretch();
+        layout->addLayout(sourceTools);
+        connect(add_,&QPushButton::clicked,this,[this]{showAddPopup();});
+        connect(tabs_,&QTabBar::currentChanged,this,[this](int mode){switchLayout(mode);});
         status_=new QLabel(tr("Aufnahme: Inaktiv · Replay: Inaktiv"),this);
         status_->setWordWrap(true);status_->setToolTip(tr("Aufnahme und Replay folgen OBS automatisch. Audio stammt aus den globalen OBS-Aufnahmespuren. Dateien: Unterordner CaptureIQ Shorts."));layout->addWidget(status_);
         connect(preview_,&QPushButton::toggled,this,[this](bool on){
             syncPreview();
             preview_->setText(on?tr("Vorschau pausieren"):tr("Vorschau starten"));
         });
-        connect(add_,&QPushButton::clicked,this,[this]{
-            const auto id=available_->currentData().toString();
-            const bool video=available_->currentData(videoRole).toBool();
-            if(id.isEmpty()||selection_.selected(id.toStdString()))return;
-            if(video&&!canvas_->add(id))return;
-            if(!selection_.set(id.toStdString(),true)){
-                if(video)canvas_->remove(canvas_->count()-1);
-                return;
-            }
-            auto* item=new QListWidgetItem(available_->currentText(),layers_);
-            {
-                const QSignalBlocker blocker(layers_);
-                item->setData(Qt::UserRole,id);
-                item->setData(videoRole,video);
-                refreshLayerLabel(layers_->count()-1);
-            }
-            layers_->setCurrentRow(layers_->count()-1);
-            updatePicker();
-            requestSave();
-        });
-        canvas_->setChangedHandler([this]{requestSave();});
-        connect(layers_,&QListWidget::currentRowChanged,this,[this](int i){canvas_->select(videoIndex(i));updateTools();});
-        connect(available_,&QComboBox::currentIndexChanged,this,[this](int){updateTools();});
-        canvas_->setSelectionHandler([this](int i){layers_->setCurrentRow(rowForVideo(i));});
         timer_=new QTimer(this);timer_->setInterval(1500);
         connect(timer_,&QTimer::timeout,this,[this]{refresh();});
         outputTimer_=new QTimer(this);outputTimer_->setInterval(100);
@@ -548,131 +631,115 @@ public:
         updateTools();
         requestSave();
     }
-    void removeRow(int row){
-        if(row<0||row>=layers_->count())return;
-        const int v=videoIndex(row);
-        selection_.set(layers_->item(row)->data(Qt::UserRole).toString().toStdString(),false);
-        if(v>=0)canvas_->remove(v);
-        delete layers_->takeItem(row);
-        canvas_->select(videoIndex(layers_->currentRow()));
-        updateTools();
+    void removeRowFor(int mode,int row){
+        auto* list=lists_[mode];auto* c=canvases_[mode];
+        if(row<0||row>=list->count())return;
+        const int v=videoIndex(list,row);
+        selections_[mode].set(list->item(row)->data(Qt::UserRole).toString().toStdString(),false);
+        if(v>=0)c->remove(v);
+        delete list->takeItem(row);
+        c->select(videoIndex(list,list->currentRow()));
     }
+    void removeRow(int row){removeRowFor(active_,row);updateTools();}
     void refresh(){
         applyResolution();
         std::vector<clipcore::Input> inputs;
         obs_enum_sources(collect,&inputs);
-        if(selection_.update(std::move(inputs))){
-            for(int i=layers_->count()-1;i>=0;--i){
-                auto* item=layers_->item(i);
-                const auto id=item->data(Qt::UserRole).toString().toStdString();
-                if(!selection_.selected(id)){removeRow(i);continue;}
-                refreshLayerLabel(i);
+        for(int mode=0;mode<2;++mode){
+            if(selections_[mode].update(inputs)){
+                auto* list=lists_[mode];
+                for(int i=list->count()-1;i>=0;--i){
+                    const auto id=list->item(i)->data(Qt::UserRole).toString().toStdString();
+                    if(!selections_[mode].selected(id)){removeRowFor(mode,i);continue;}
+                    refreshLayerLabelFor(mode,i);
+                }
             }
-            updatePicker();
         }
-        status_->setText(outputs_.status());
+        updateTools();updateStatus();
     }
     void requestSave(){
-        if(outputs_.busy())outputs_.tick(canvas_->snapshot());
+        if(outputs_.busy())outputs_.tick(canvases_[Shorts]->snapshot());
         if(ready_)obs_frontend_save();
     }
-    void saveLayout(obs_data_t* data){
-        // While loading, keep the already supplied data instead of saving an empty UI.
-        if(!ready_){
-            if(pending_){
-                obs_data_set_string(data,layoutKey,savedJson_.toUtf8().constData());
-                obs_data_set_int(data,resolutionKey,resolutionMode_);
-                obs_data_set_int(data,widthKey,manualWidth_);
-            }
-            return;
-        }
-        obs_data_set_int(data,resolutionKey,resolutionMode_);
-        obs_data_set_int(data,widthKey,manualWidth_);
+    QString serialize(int mode){
         QJsonArray rows;
-        for(int i=0;i<layers_->count();++i){
+        auto* list=lists_[mode];auto* c=canvases_[mode];
+        // Back-to-front on disk preserves the v0.8 Shorts format exactly.
+        for(int i=list->count()-1;i>=0;--i){
             QJsonObject row;
-            row["uuid"]=layers_->item(i)->data(Qt::UserRole).toString();
-            if(isVideo(i)){
-                auto t=canvas_->transform(videoIndex(i));
-                auto r=t.rect;auto c=t.crop;
-                row["transform"]=QJsonArray{r.x,r.y,r.w,r.h,c.left,c.top,c.right,c.bottom};
+            row["uuid"]=list->item(i)->data(Qt::UserRole).toString();
+            const int v=videoIndex(list,i);
+            if(v>=0){
+                const auto t=c->transform(v);auto r=t.rect;auto crop=t.crop;
+                row["transform"]=QJsonArray{r.x,r.y,r.w,r.h,crop.left,crop.top,crop.right,crop.bottom};
                 row["stretch"]=t.stretch;
-                row["visible"]=canvas_->layerVisible(videoIndex(i));
-                row["locked"]=canvas_->layerLocked(videoIndex(i));
+                row["visible"]=c->layerVisible(v);
+                row["locked"]=c->layerLocked(v);
             }
             rows.append(row);
         }
-        auto bytes=QJsonDocument(rows).toJson(QJsonDocument::Compact);
-        obs_data_set_string(data,layoutKey,bytes.constData());
+        return QString::fromUtf8(QJsonDocument(rows).toJson(QJsonDocument::Compact));
+    }
+    void saveLayout(obs_data_t* data){
+        if(!ready_&&!pending_)return;
+        for(int mode=0;mode<2;++mode){
+            const auto json=ready_?serialize(mode):savedJson_[mode];
+            obs_data_set_string(data,layoutKeys[mode],json.toUtf8().constData());
+            obs_data_set_int(data,resolutionKeys[mode],resolutionModes_[mode]);
+            obs_data_set_int(data,widthKeys[mode],manualWidths_[mode]);
+        }
     }
     void clearLayout(){
-        preview_->setChecked(false);canvas_->clear();layers_->clear();
-        selection_=clipcore::SourceSelection{};updatePicker();
+        preview_->setChecked(false);
+        for(int mode=0;mode<2;++mode){
+            canvases_[mode]->setPreview(false);canvases_[mode]->clear();lists_[mode]->clear();
+            selections_[mode]=clipcore::SourceSelection{};
+        }
+        updateTools();
     }
     void queueLayout(obs_data_t* data){
         ready_=false;pending_=true;
-        savedJson_=QString::fromUtf8(obs_data_get_string(data,layoutKey));
-        const auto mode=obs_data_get_int(data,resolutionKey);
-        resolutionMode_=mode>=Recording&&mode<=Manual?static_cast<ResolutionMode>(mode):Recording;
-        const auto width=obs_data_get_int(data,widthKey);
-        manualWidth_=width>=180&&width<=4320?clipcore::portrait_resolution(uint32_t(width),uint32_t(width)).width:1080;
-        // OBS finishes restoring public sources before the next UI event.
+        for(int mode=0;mode<2;++mode){
+            savedJson_[mode]=QString::fromUtf8(obs_data_get_string(data,layoutKeys[mode]));
+            const auto resolution=obs_data_get_int(data,resolutionKeys[mode]);
+            resolutionModes_[mode]=obs_data_has_user_value(data,resolutionKeys[mode])&&resolution>=Recording&&resolution<=Manual?
+                static_cast<ResolutionMode>(resolution):(mode==Shorts?Recording:Manual);
+            const auto width=obs_data_get_int(data,widthKeys[mode]);
+            manualWidths_[mode]=width>=180&&width<=4320?clipcore::portrait_resolution(uint32_t(width),uint32_t(width)).width:1080;
+        }
         QTimer::singleShot(0,this,[this]{finishCollection();});
     }
     void finishCollection(){
         if(ready_)return;
         if(!pending_){ready_=true;refresh();syncExistingOutputs();return;}
-        clearLayout();
-        refresh();
-        QJsonParseError error{};
-        const auto doc=QJsonDocument::fromJson(savedJson_.toUtf8(),&error);
-        if(error.error==QJsonParseError::NoError&&doc.isArray()){
-            const auto rows=doc.array();
-            for(const auto& value:rows){
+        clearLayout();refresh();
+        for(int mode=0;mode<2;++mode){
+            QJsonParseError error{};
+            const auto doc=QJsonDocument::fromJson(savedJson_[mode].toUtf8(),&error);
+            if(error.error!=QJsonParseError::NoError||!doc.isArray())continue;
+            for(const auto& value:doc.array()){
                 if(!value.isObject())continue;
-                auto row=value.toObject();
-                const auto uuid=row.value("uuid").toString();
-                if(uuid.isEmpty()||selection_.selected(uuid.toStdString()))continue;
-                auto& inputs=selection_.inputs();
-                auto it=std::find_if(inputs.begin(),inputs.end(),[&](const auto& x){return x.uuid==uuid.toStdString();});
-                if(it==inputs.end())continue;
-                if(it->video&&!canvas_->add(uuid))continue;
-                selection_.set(it->uuid,true);
-                auto* item=new QListWidgetItem(label(*it),layers_);
-                const QSignalBlocker blocker(layers_);
-                item->setData(Qt::UserRole,uuid);
-                item->setData(videoRole,it->video);
-                if(it->video){
-                    auto values=row.value("transform").toArray();
-                    if(values.size()==8&&std::all_of(values.begin(),values.end(),[](const auto& v){return v.isDouble();})){
-                        clipcore::Transform t{{values[0].toDouble(),values[1].toDouble(),values[2].toDouble(),values[3].toDouble()},
-                            {values[4].toDouble(),values[5].toDouble(),values[6].toDouble(),values[7].toDouble()},row.value("stretch").toBool(false)};
-                        canvas_->setTransform(canvas_->count()-1,t);
-                    }
-                    canvas_->setLayerVisible(canvas_->count()-1,row.value("visible").toBool(true));
-                    canvas_->setLayerLocked(canvas_->count()-1,row.value("locked").toBool(false));
-                    refreshLayerLabel(layers_->count()-1);
-                }
+                const auto row=value.toObject();
+                const auto uuid=row.value("uuid").toString().toStdString();
+                if(uuid.empty())continue;
+                const auto& inputs=selections_[mode].inputs();
+                auto it=std::find_if(inputs.begin(),inputs.end(),[&](const auto& x){return x.uuid==uuid;});
+                if(it!=inputs.end())addSource(mode,*it,row);
             }
         }
-        if(layers_->count()){layers_->setCurrentRow(0);canvas_->select(videoIndex(0));}
-        pending_=false;ready_=true;updatePicker();syncExistingOutputs();
+        pending_=false;ready_=true;updateTools();syncExistingOutputs();
     }
     void pauseForCollection(){
         outputTimer_->stop();outputs_.shutdown();format_->setEnabled(true);
         if(ready_){
-            auto* data=obs_data_create();
-            saveLayout(data);
-            savedJson_=QString::fromUtf8(obs_data_get_string(data,layoutKey));
-            obs_data_release(data);
+            for(int mode=0;mode<2;++mode)savedJson_[mode]=serialize(mode);
             pending_=true;ready_=false;
         }
         clearLayout();
     }
     void resetCollection(){
-        // Cleanup occurs after the old scene collection was unloaded.
-        ready_=false;pending_=false;savedJson_.clear();clearLayout();
-        resolutionMode_=Recording;manualWidth_=1080;applyResolution();
+        ready_=false;pending_=false;savedJson_={};clearLayout();
+        resolutionModes_={Recording,Manual};manualWidths_={1080,1080};applyResolution();
     }
     void bindDockVisibility() {
         // QDockWidget::visibilityChanged also fires when a tabified dock is
@@ -696,18 +763,18 @@ public:
         if(obs_frontend_replay_buffer_active()&&!outputs_.replaying())outputEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
     }
     void syncOutputs(){
-        outputs_.tick(canvas_->snapshot());
-        status_->setText(outputs_.status());
-        format_->setEnabled(!outputs_.busy());
+        outputs_.tick(canvases_[Shorts]->snapshot());
+        updateStatus();
+        format_->setEnabled(active_!=Shorts||!outputs_.busy());
         if(!outputs_.busy()){outputTimer_->stop();applyResolution();}
     }
     void outputEvent(obs_frontend_event event){
         switch(event){
         case OBS_FRONTEND_EVENT_RECORDING_STARTED:
-            if(ready_&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvas_->snapshot());}
+            if(ready_&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvases_[Shorts]->snapshot());}
             break;
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
-            if(ready_&&!outputs_.replaying()){applyResolution();outputs_.startReplay(canvas_->snapshot());}
+            if(ready_&&!outputs_.replaying()){applyResolution();outputs_.startReplay(canvases_[Shorts]->snapshot());}
             break;
         case OBS_FRONTEND_EVENT_RECORDING_STOPPING:
         case OBS_FRONTEND_EVENT_RECORDING_STOPPED: outputs_.stopRecording();break;
@@ -722,7 +789,7 @@ public:
         if(outputs_.busy())outputTimer_->start();
     }
     ~ShortsDock() override{outputs_.shutdown();stopUpdateCheck();}
-    void shutdown(){timer_->stop();outputTimer_->stop();outputs_.shutdown();stopUpdateCheck();canvas_->shutdown();}
+    void shutdown(){timer_->stop();outputTimer_->stop();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();
