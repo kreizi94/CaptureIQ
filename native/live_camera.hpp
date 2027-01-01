@@ -3,6 +3,7 @@
 #include "mac_camera_sink.hpp"
 #include <cstring>
 
+
 namespace captureiq {
 class LiveCamera {
     static constexpr const char* outputId="captureiq_virtual_camera_output";
@@ -51,6 +52,8 @@ class LiveCamera {
     struct RawOutput {
         obs_output_t* output;
         MacCameraSink sink;
+        uint32_t divisor{1};
+        uint32_t frameIndex{};
     };
 #endif
 public:
@@ -59,7 +62,12 @@ public:
         static obs_output_info info{};
         info.id=outputId;info.flags=OBS_OUTPUT_VIDEO;
         info.get_name=[](void*)->const char*{return "CaptureIQ Live Camera";};
-        info.create=[](obs_data_t*,obs_output_t* out)->void*{return new RawOutput{out};};
+        info.create=[](obs_data_t* settings,obs_output_t* out)->void*{
+            auto* self=new RawOutput{out};
+            const auto value=obs_data_get_int(settings,"frame_divisor");
+            self->divisor=value>=1&&value<=UINT32_MAX?uint32_t(value):1;
+            return self;
+        };
         info.destroy=[](void* data){delete static_cast<RawOutput*>(data);};
         info.start=[](void* data)->bool{
             auto* self=static_cast<RawOutput*>(data);auto* out=self->output;
@@ -72,7 +80,9 @@ public:
             conversion.colorspace=VIDEO_CS_709;conversion.range=VIDEO_RANGE_PARTIAL;
             obs_output_set_video_conversion(out,&conversion);
             std::string error;
-            if(!self->sink.start(video->width,video->height,video->fps_num,video->fps_den,error)){
+            const auto rate=clipcore::divided({video->fps_num,video->fps_den},self->divisor);
+            self->frameIndex=0;
+            if(!rate.valid()||!self->sink.start(video->width,video->height,rate.num,rate.den,error)){
                 obs_output_set_last_error(out,error.c_str());return false;
             }
             if(!obs_output_begin_data_capture(out,0)){self->sink.stop();return false;}
@@ -83,7 +93,11 @@ public:
             self->sink.stop();obs_output_end_data_capture(self->output);
         };
         info.raw_video=[](void* data,video_data* frame){
-            static_cast<RawOutput*>(data)->sink.frame(frame->data[0],frame->data[1],
+            auto* self=static_cast<RawOutput*>(data);
+            const bool send=self->frameIndex==0;
+            if(++self->frameIndex>=self->divisor)self->frameIndex=0;
+            if(!send)return;
+            self->sink.frame(frame->data[0],frame->data[1],
                 frame->linesize[0],frame->linesize[1],frame->timestamp);
         };
         obs_register_output(&info);
@@ -100,7 +114,7 @@ public:
         if(!error_.isEmpty())return QStringLiteral("Fehler: ")+error_;
         return QStringLiteral("Inaktiv");
     }
-    bool start(VideoCanvas::Snapshot snapshot){
+    bool start(VideoCanvas::Snapshot snapshot,clipcore::FrameRate requested={}){
         if(busy())return false;
         error_.clear();
 #ifndef __APPLE__
@@ -111,6 +125,9 @@ public:
             return fail(QStringLiteral("Bitte zuerst eine sichtbare Videoquelle unter Live hinzufügen."));
         obs_video_info video{};
         if(!obs_get_video_info(&video))return fail(QStringLiteral("OBS-Video nicht verfügbar"));
+        const clipcore::FrameRate globalRate{video.fps_num,video.fps_den};
+        const uint32_t divisor=requested.valid()?clipcore::frame_divisor(globalRate,requested):1;
+        if(!divisor)return fail(QStringLiteral("Gewählte FPS passen nicht zum globalen OBS-Bildtakt. Bitte CaptureIQ-Einstellungen prüfen."));
         video.base_width=video.output_width=snapshot.size.width;
         video.base_height=video.output_height=snapshot.size.height;
         video.output_format=VIDEO_FORMAT_NV12;
@@ -123,7 +140,10 @@ public:
         if(!composition_)return fail(QStringLiteral("Live-Komposition nicht verfügbar"));
         composition_->size=snapshot.size;
         composition_->replace(std::move(snapshot));obs_canvas_set_channel(canvas_,0,source_);
-        output_=obs_output_create(outputId,"CaptureIQ Live Camera",nullptr,nullptr);
+        auto* settings=obs_data_create();
+        obs_data_set_int(settings,"frame_divisor",divisor);
+        output_=obs_output_create(outputId,"CaptureIQ Live Camera",settings,nullptr);
+        obs_data_release(settings);
         if(!output_)return fail(QStringLiteral("Kamera-Ausgabe konnte nicht erstellt werden"));
         signal_handler_connect(obs_output_get_signal_handler(output_),"stop",onStop,this);
         obs_output_set_media(output_,obs_canvas_get_video(canvas_),obs_get_audio());
@@ -131,7 +151,8 @@ public:
             const auto* reason=obs_output_get_last_error(output_);
             return fail(reason&&*reason?QString::fromUtf8(reason):QStringLiteral("Virtuelle Kamera konnte nicht starten"));
         }
-        blog(LOG_INFO,"[CaptureIQ Live] Camera started %ux%u @ %u/%u",video.output_width,video.output_height,video.fps_num,video.fps_den);
+        const auto rate=clipcore::divided(globalRate,divisor);
+        blog(LOG_INFO,"[CaptureIQ Live] Camera started %ux%u @ %u/%u",video.output_width,video.output_height,rate.num,rate.den);
         return true;
 #endif
     }
