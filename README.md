@@ -25,7 +25,7 @@ Der Dock zeigt nur bei einem neueren veröffentlichten Build „Update verfügba
 
 Die Versionsprüfung nutzt die GitHub-Releases-API dieses Repositorys. Sie berücksichtigt veröffentlichte Test-Builds mit passendem macOS-arm64-Installer und benötigt weder ein getrenntes Versionsrepository noch einen Zugriffstoken.
 
-Die Update-Abfrage verwendet im Hintergrund libcurl mit regulärer TLS-Zertifikatsprüfung (kein Qt-TLS-Plugin erforderlich). Fehler werden im OBS-Log protokolliert. Über einen Rechtsklick auf das Format-Label lässt sich die Prüfung manuell starten. Der Plugin-Manager erhält Name und Versionsnummer aus dem mitinstallierten Manifest; `src/version.txt` ist die gemeinsame Quelle für Build, PKG und Manifest.
+Die Update-Abfrage verwendet im Hintergrund libcurl mit regulärer TLS-Zertifikatsprüfung (kein Qt-TLS-Plugin erforderlich). Fehler werden im OBS-Log protokolliert. Die manuelle Updateprüfung befindet sich im Zahnrad-Einstellungsdialog und zeigt Suche, aktueller Stand, neues Update oder Fehler an. Der Plugin-Manager erhält Name und Versionsnummer aus dem mitinstallierten Manifest; `src/version.txt` ist die gemeinsame Quelle für Build, PKG und Manifest.
 
 ## Gekoppelte Aufnahme und Replay
 OBS bleibt die einzige Aufnahme- und Replay-Steuerung. CaptureIQ übernimmt den aktiven Encoder samt Einstellungen, OBS-Videotakt, Audio-Mix-Spuren und Replay-Grenzen. Normale OBS-Aufnahmen und Replays bleiben unverändert; Hochformat-Dateien werden in `CaptureIQ Shorts` unter dem jeweiligen Aufnahmeverzeichnis angelegt. Unterstützt sind Standard-Ausgaben (FFmpeg-Muxer, Hybrid-MP4/MOV) und der native OBS-Replay-Puffer. Ein benutzerdefinierter FFmpeg-Ausgang wird nicht gekoppelt. Die Auflösung kann während aktiver Ausgaben nicht gewechselt werden. Der Replay-Speicherimpuls folgt dem tatsächlichen OBS-Speichersignal; die Endzeitpunkte können geringfügig abweichen. Ressourcenbedarf und tatsächliche Ausgabe-FPS müssen im Test geprüft werden.
@@ -50,3 +50,5 @@ Aufnahme und Replay haben je einen persistenten Modus: Automatisch (folgt OBS), 
 
 ### Geplante Export-Pipeline
 Drei Modi: fertiges Reel ohne zusätzliche Projektdatei, Schnittprojekt (XML + referenzierte Medien), oder beides. Zielprogramme DaVinci Resolve, Premiere Pro und Final Cut Pro mit geeigneten XML-Dialekten. Individueller Vor-/Nachlauf nur in der XML-Timeline: 30 Sekunden Reel + je 5 Sekunden verfügbare Aufnahme = 40 Sekunden Timeline; Marker kennzeichnen den eigentlichen KI-Schnitt. Keine Löschung globaler OBS-Medien; temporäres CaptureIQ-Rohmaterial nur nach erfolgreichem finalem Render und wenn nicht von XML benötigt. Analyse, Render und XML-Export sind noch nicht implementiert.
+
+Die Vorschau-Kopfzeile zeigt die Auflösung und FPS in einer kompakten, einzeiligen Anzeige. Ein themenspezifischer Play/Pause-Button steuert die Vorschau. Bei sehr schmalem Dock ist die vollständige Information als Tooltip verfügbar.
