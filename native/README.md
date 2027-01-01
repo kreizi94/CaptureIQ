@@ -1,4 +1,4 @@
-# CaptureIQ Shorts — 0.9.1-dev
+# CaptureIQ Shorts — 0.10.0-dev
 
 Experimenteller OBS-Dock-Adapter für Apple Silicon (OBS 33.1.0; Testinstallation 33.1.0-beta1), Windows x64 folgt. Der alte Bundle- und Dock-Schlüssel bleibt zur Aktualisierung erhalten.
 
@@ -26,7 +26,7 @@ GitHub Actions → **Native macOS dock (experimental)** → Run workflow (main),
 9. Aufnahme und Replay gleichzeitig nutzen; Aufnahme zuerst stoppen, Replay speichern, danach umgekehrt. OBS-Log auf Encoderfehler und verlorene Frames prüfen; auch Hybrid-MOV und pausierte Vorschau testen.
 10. OBS-Aufnahmepause (sofern verfügbar), Profil-/Szenensammlungswechsel und OBS-Neustart nach gestoppten Ausgaben testen. Die globale Aufnahme darf durch CaptureIQ-Fehler nicht beendet werden. Bei gemeinsamem Encoder ist eine isolierte Pause nicht möglich. Die Replay-Endzeit ist nicht framegenau garantiert. Benutzerdefinierte FFmpeg-Aufnahmen sind nicht unterstützt.
 
-SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.9.1-dev stehen aus.
+SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.10.0-dev stehen aus.
 
 ## Normaler macOS-Installer
 Der Installer nutzt ausschließlich die aktuelle Benutzer-Domain und den bisherigen CaptureIQ-Bundle-Pfad. Er enthält keine Installationsskripte, deklariert OBS als zu schließende Anwendung und ersetzt das Plugin-Bundle, nicht die OBS-Szenensammlungen. Die CI prüft die tatsächliche Installation im Home-Verzeichnis des macOS-Runners. Die PKG ist eine experimentelle, noch nicht notarisierte Testversion; macOS kann eine einmalige manuelle Sicherheitsfreigabe pro Paket anfordern. Für die spätere öffentliche Distribution sind Developer-ID- und Installer-Signierung sowie Notarisierung weiterhin offen. Die frühere manuelle Skriptlösung wird nicht mehr mitgeliefert. Builds stehen direkt in GitHub Releases zur Verfügung.
@@ -37,6 +37,16 @@ Im OBS-Log muss `[CaptureIQ Shorts] Version check OK` erscheinen; Netzwerkfehler
 ## Zwei unabhängige Layouts (0.9.0)
 - Tabs Shorts und Live im selben Dock, getrennte Videoquellen, Auflösungen und Transformationen je Szenensammlung. Der Live-Tab startet leer bei 1080 × 1920. Die vorhandene Shorts-Anordnung wird unverändert übernommen; auf der Liste ist die oberste Ebene im Vordergrund. Auf dem Datenträger bleibt die alte Reihenfolge erhalten.
 - Reihenfolge durch Drag-and-drop; direkte Augen- und Schloss-Bedienung. Audio-Zeilen sind informativ, Audio-Routing erfolgt weiter über OBS.
-- Test: zwei verschiedene Quellenkombinationen anlegen, Ebene ganz nach vorne/ hinten ziehen (auch an Audio-Zeile vorbei), Quelle verbergen/sperren, Layout wechseln, OBS neu starten. Beide Layouts müssen unverändert wiederkommen. Während einer laufenden Aufnahme in Live wechseln und Live-Quellen ändern; die Shorts-Datei muss ausschließlich die Shorts-Komposition zeigen. Die virtuelle Kamera ist noch nicht implementiert.
+- Test: zwei verschiedene Quellenkombinationen anlegen, Ebene ganz nach vorne/ hinten ziehen (auch an Audio-Zeile vorbei), Quelle verbergen/sperren, Layout wechseln, OBS neu starten. Beide Layouts müssen unverändert wiederkommen. Während einer laufenden Aufnahme in Live wechseln und Live-Quellen ändern; die Shorts-Datei muss ausschließlich die Shorts-Komposition zeigen. Die virtuelle Kamera muss zusätzlich mit einem realen Kamera-Empfänger getestet werden.
 
 0.9.1: Quellenschaltflächen verwenden OBS-eigene Toolbar, Icon-Ressourcen und Theme-Klassen (`icon-plus`, `indicator-visibility`, `indicator-lock`). Keine feste Breite für den Plus-Button; Bedienung und Layoutspeicherung bleiben unverändert. Sichtprüfung mit Standard-/Hell-/Dunkel-Theme auf macOS erforderlich.
+
+
+### 0.10.0 — Live-Kamera (macOS, Laufzeittest ausstehend)
+- Kamera-Button neben + startet/stoppt ausschließlich die Live-Leinwand, auch wenn Shorts aktiv oder das Dock verborgen ist. Aufnahme und Replay bleiben gekoppelt an OBS, inklusive der tatsächlich aktiven Audioencoder und Audiomischungen.
+- Nutzt die bereits installierte OBS-Kameraerweiterung. Vor dem Start andere virtuelle Kameras (auch Aitum) beenden. Im Zielprogramm „OBS Virtual Camera“ auswählen. Kein eigener Kameratreiber, kein Audio über die Kamera. Formatannahme und Bildrate durch Zielprogramme sind separat zu testen.
+- Test: 1080 × 1920 Live, 1440 × 2560 Shorts; Live-Kamera starten, Tab wechseln, Vorschau pausieren, gleichzeitig global aufnehmen/Replay speichern, Kamera stoppen. Im Empfänger muss das unabhängige Live-Bild ohne Verzerrung erscheinen; Shorts-Dateien müssen unverändert bleiben. Aitum bis zum erfolgreichen Test behalten.
+- Export-Voreinstellungen und tatsächliche XML-Timeline-Ausgabe für Resolve/Premiere sind ein separater nächster Schritt; noch nicht verfügbar.
+
+#### Gemeinsame Video-Einstellungen
+Das Auflösungs-Dropdown im Dock entfällt. Über das Zahnrad lassen sich Shorts/Aufnahme und Live/Kamera getrennt konfigurieren: „Globale OBS-Einstellungen übernehmen“ oder eigene 9:16-Auflösung und FPS. Die globalen Audioencoder, Spuren und Aufnahmeparameter bleiben unverändert. Neue Szenensammlungen übernehmen beide globalen Einstellungen; zuvor gespeicherte manuelle Breiten bleiben bestehen. Die OBS-Hauptgrafikschleife bestimmt den Takt aller Leinwände: nur exakte ganzzahlige FPS-Teiler (z. B. 60 → 30) sind ohne künstliche Frames möglich. Shorts benutzt den Encoder-FPS-Divisor; Live übergibt nur jedes n-te Frame mit passender Sample-Dauer. Die tatsächliche FPS-Annahme durch die macOS-Kameraerweiterung und Empfänger muss separat getestet werden. Einstellungen werden pro Szenensammlung gespeichert; laufende Ausgaben lassen sich nicht umkonfigurieren. XML-Exporte sind weiterhin ein separater Folgeschritt.

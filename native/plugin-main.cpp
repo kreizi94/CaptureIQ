@@ -11,6 +11,7 @@
 #include <QStackedWidget>
 #include "video_canvas.hpp"
 #include "coupled_output.hpp"
+#include "live_camera.hpp"
 #include <QLabel>
 #include <QPushButton>
 #include <QTimer>
@@ -42,7 +43,11 @@
 #include <QIcon>
 #include <QPixmap>
 #include <QPainter>
-#include <QInputDialog>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QSpinBox>
+#include <QTabWidget>
+#include <QGroupBox>
 #include <util/config-file.h>
 #include <QMessageBox>
 #ifndef CAPTUREIQ_BUILD
@@ -52,7 +57,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.9.1-dev"
+#define CAPTUREIQ_VERSION "0.10.0-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -104,21 +109,28 @@ class ShortsDock final : public QWidget {
     VideoCanvas* canvas_{};
     clipcore::SourceSelection& selection(){return selections_[active_];}
     captureiq::CoupledOutput outputs_;
+    captureiq::LiveCamera camera_;
     QTimer* outputTimer_{};
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
     QPushButton* preview_;
     QToolButton* add_{};
+    QToolButton* cameraButton_{};
     bool ready_{};
     bool pending_{};
     std::array<QString,2> savedJson_;
     static constexpr const char* layoutKeys[2]={"captureiq_shorts_layout_v1","captureiq_live_layout_v1"};
     static constexpr const char* resolutionKeys[2]={"captureiq_shorts_resolution_mode","captureiq_live_resolution_mode"};
     static constexpr const char* widthKeys[2]={"captureiq_shorts_resolution_width","captureiq_live_resolution_width"};
+    static constexpr const char* fpsNumKeys[2]={"captureiq_shorts_fps_num","captureiq_live_fps_num"};
+    static constexpr const char* fpsDenKeys[2]={"captureiq_shorts_fps_den","captureiq_live_fps_den"};
     enum ResolutionMode { Recording=0,Base=1,Manual=2 };
-    std::array<ResolutionMode,2> resolutionModes_{Recording,Manual};
+    std::array<ResolutionMode,2> resolutionModes_{Recording,Recording};
     std::array<int,2> manualWidths_{1080,1080};
-    QToolButton* format_{};
+    std::array<clipcore::FrameRate,2> customFps_{};
+    QToolButton* settingsButton_{};
+    QLabel* format_{};
+    unsigned collectionRevision_{};
     QLabel* status_{};
     QTimer* timer_;
     QLabel* updateLink_{};
@@ -159,51 +171,163 @@ class ShortsDock final : public QWidget {
     }
     void applyResolutionFor(int mode){
         auto* c=canvases_[mode];
-        if(!c||(mode==Shorts&&outputs_.busy()))return;
+        if(!c||(mode==Shorts?outputs_.busy():camera_.busy()))return;
         auto size=c->canvasSize();
         if(resolutionModes_[mode]==Manual)size=clipcore::portrait_resolution(manualWidths_[mode],manualWidths_[mode]);
         else{
             obs_video_info video{};
             if(obs_get_video_info(&video))
-                size=resolutionModes_[mode]==Base?clipcore::portrait_resolution(video.base_width,video.base_height):recordingSize(video);
+                size=resolutionModes_[mode]==Base?clipcore::portrait_resolution(video.base_width,video.base_height):
+                    (mode==Shorts?recordingSize(video):clipcore::portrait_resolution(video.output_width,video.output_height));
         }
         c->setCanvasSize(size);
+    }
+    bool outputBusy(int mode)const{return mode==Shorts?outputs_.busy():camera_.busy();}
+    static clipcore::FrameRate globalRate(){
+        obs_video_info video{};
+        if(!obs_get_video_info(&video))return {};
+        return {video.fps_num,video.fps_den};
+    }
+    static uint32_t recordingDivisor(){
+        uint32_t divisor=1;
+        auto* output=obs_frontend_get_recording_output();
+        if(output){
+            if(auto* encoder=obs_output_get_video_encoder(output))
+                divisor=std::max(1u,obs_encoder_get_frame_rate_divisor(encoder));
+            obs_output_release(output);
+        }
+        return divisor;
+    }
+    clipcore::FrameRate requestedRate(int mode)const{
+        return resolutionModes_[mode]==Manual?customFps_[mode]:clipcore::FrameRate{};
+    }
+    static QString fpsText(clipcore::FrameRate rate){
+        if(!rate.valid())return QStringLiteral("—");
+        return QString::number(double(rate.num)/rate.den,'f',rate.num%rate.den?2:0);
     }
     void applyResolution(){
         if(!format_||!canvas_)return;
         applyResolutionFor(Shorts);applyResolutionFor(Live);
         const auto size=canvas_->canvasSize();
-        format_->setText(tr("9:16 · %1 × %2").arg(size.width).arg(size.height));
-        format_->setEnabled(active_!=Shorts||!outputs_.busy());
+        const auto global=globalRate();
+        const auto requested=requestedRate(active_);
+        const auto rate=requested.valid()?requested:clipcore::divided(global,active_==Shorts?recordingDivisor():1);
+        const auto fps=requested.valid()&&!clipcore::frame_divisor(global,requested)?tr("FPS nicht verfügbar"):tr("%1 FPS").arg(fpsText(rate));
+        format_->setText(tr("9:16 · %1 × %2 · %3").arg(size.width).arg(size.height).arg(fps));
     }
-    void setResolution(ResolutionMode mode,int width=1080){
-        if(active_==Shorts&&outputs_.busy())return;
-        resolutionModes_[active_]=mode;
-        if(mode==Manual)manualWidths_[active_]=clipcore::portrait_resolution(width,width).width;
-        applyResolution();requestSave();
-    }
-    void populateResolutionMenu(QMenu* menu){
-        menu->clear();
-        auto add=[&](const QString& name,ResolutionMode mode,int width=1080){
-            auto* action=menu->addAction(name);
-            action->setCheckable(true);
-            action->setChecked(resolutionModes_[active_]==mode&&(mode!=Manual||manualWidths_[active_]==width));
-            connect(action,&QAction::triggered,this,[this,mode,width]{setResolution(mode,width);});
+    void showSettings(){
+        if(!ready_)return;
+        const auto revision=collectionRevision_;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("CaptureIQ – Einstellungen"));
+        auto* root=new QVBoxLayout(&dialog);
+        auto* pages=new QTabWidget(&dialog);
+        root->addWidget(pages);
+        struct Page {
+            QCheckBox* inherit{};
+            QSpinBox* width{};
+            QLabel* size{};
+            QComboBox* fps{};
+            bool busy{};
         };
-        add(tr("OBS-Aufnahme übernehmen (automatisch)"),Recording);
-        add(tr("OBS-Basisleinwand übernehmen (automatisch)"),Base);
-        menu->addSeparator();
-        for(const int width:{720,1080,1440,2160})
-            add(tr("%1 × %2").arg(width).arg(width/9*16),Manual,width);
-        auto* custom=menu->addAction(tr("Eigene Auflösung…"));
-        custom->setCheckable(true);
-        custom->setChecked(resolutionModes_[active_]==Manual&&manualWidths_[active_]!=720&&manualWidths_[active_]!=1080&&manualWidths_[active_]!=1440&&manualWidths_[active_]!=2160);
-        connect(custom,&QAction::triggered,this,[this]{
-            bool ok=false;
-            const int w=QInputDialog::getInt(this,tr("Eigene Hochformat-Auflösung"),
-                tr("Breite in Pixeln (9:16; nächstes Vielfaches von 18):"),canvas_->canvasSize().width,180,4320,18,&ok);
-            if(ok)setResolution(Manual,w);
+        std::array<Page,2> fields{};
+        const auto global=globalRate();
+        for(int mode=0;mode<2;++mode){
+            auto& field=fields[mode];
+            auto* page=new QWidget(pages);
+            auto* layout=new QVBoxLayout(page);
+            auto* form=new QFormLayout;
+            field.busy=outputBusy(mode);
+            field.inherit=new QCheckBox(tr("Globale OBS-Einstellungen übernehmen"),page);
+            field.inherit->setChecked(resolutionModes_[mode]!=Manual);
+            layout->addWidget(field.inherit);
+            obs_video_info video{};
+            auto autoSize=canvases_[mode]->canvasSize();
+            if(obs_get_video_info(&video))autoSize=mode==Shorts?recordingSize(video):clipcore::portrait_resolution(video.output_width,video.output_height);
+            const auto autoRate=clipcore::divided(global,mode==Shorts?recordingDivisor():1);
+            auto* globalInfo=new QLabel(tr("%1 × %2 · %3 FPS (9:16)").arg(autoSize.width).arg(autoSize.height).arg(fpsText(autoRate)),page);
+            layout->addWidget(globalInfo);
+            field.width=new QSpinBox(page);
+            field.width->setRange(180,4320);field.width->setSingleStep(18);
+            field.width->setValue(manualWidths_[mode]);
+            form->addRow(tr("Breite (Pixel)"),field.width);
+            field.size=new QLabel(page);form->addRow(tr("Auflösung"),field.size);
+            auto updateSize=[width=field.width,label=field.size]{
+                const auto size=clipcore::portrait_resolution(uint32_t(width->value()),uint32_t(width->value()));
+                label->setText(QStringLiteral("%1 × %2 (9:16)").arg(size.width).arg(size.height));
+            };
+            connect(field.width,qOverload<int>(&QSpinBox::valueChanged),page,[updateSize](int){updateSize();});
+            updateSize();
+            field.fps=new QComboBox(page);
+            field.fps->addItem(tr("OBS-Bildrate (%1 FPS)").arg(fpsText(autoRate)));
+            std::vector<clipcore::FrameRate> rates{{}};
+            for(uint32_t divisor=1;divisor<=8;++divisor){
+                const auto rate=clipcore::divided(global,divisor);
+                if(!rate.valid()||double(rate.num)/rate.den<10)continue;
+                rates.push_back(rate);
+                field.fps->addItem(tr("%1 FPS").arg(fpsText(rate)));
+            }
+            const auto saved=customFps_[mode];
+            int selected=0;
+            if(saved.valid()){
+                for(size_t i=1;i<rates.size();++i)if(clipcore::same_rate(saved,rates[i]))selected=int(i);
+                if(!selected){
+                    selected=int(rates.size());rates.push_back(saved);
+                    field.fps->addItem(tr("%1 FPS – derzeit nicht verfügbar").arg(fpsText(saved)));
+                }
+            }
+            for(size_t i=0;i<rates.size();++i){
+                field.fps->setItemData(int(i),qulonglong(rates[i].num),Qt::UserRole);
+                field.fps->setItemData(int(i),qulonglong(rates[i].den),Qt::UserRole+1);
+            }
+            field.fps->setCurrentIndex(selected);
+            form->addRow(tr("Bildrate"),field.fps);
+            layout->addLayout(form);
+            auto* hint=new QLabel(tr("Die Bildrate muss dem globalen OBS-Takt oder einem ganzzahligen Teiler entsprechen. Auflösung bleibt 9:16."),page);
+            hint->setWordWrap(true);layout->addWidget(hint);
+            if(field.busy){
+                auto* running=new QLabel(tr("Ausgabe läuft. Zum Ändern zuerst die Ausgabe beenden."),page);
+                running->setWordWrap(true);layout->addWidget(running);
+            }
+            layout->addStretch();
+            auto enable=[inherit=field.inherit,width=field.width,fps=field.fps,busy=field.busy]{
+                const bool enabled=!busy&&!inherit->isChecked();width->setEnabled(enabled);fps->setEnabled(enabled);
+            };
+            field.inherit->setEnabled(!field.busy);
+            connect(field.inherit,&QCheckBox::toggled,page,[enable](bool){enable();});
+            enable();
+            pages->addTab(page,mode==Shorts?tr("Shorts / Aufnahme"):tr("Live / Kamera"));
+        }
+        pages->setCurrentIndex(active_);
+        auto* updates=new QPushButton(tr("Nach Updates suchen"),&dialog);
+        connect(updates,&QPushButton::clicked,&dialog,[this]{checkForUpdate();});
+        root->addWidget(updates,0,Qt::AlignLeft);
+        auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+        root->addWidget(buttons);
+        connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+            if(!ready_||revision!=collectionRevision_){dialog.reject();return;}
+            for(int mode=0;mode<2;++mode){
+                const auto& f=fields[mode];
+                if(f.busy)continue;
+                if(outputBusy(mode)){
+                    QMessageBox::warning(&dialog,tr("Ausgabe aktiv"),tr("Bitte laufende Ausgaben vor dem Speichern beenden."));return;
+                }
+                const clipcore::FrameRate selected{uint32_t(f.fps->currentData(Qt::UserRole).toULongLong()),uint32_t(f.fps->currentData(Qt::UserRole+1).toULongLong())};
+                if(!f.inherit->isChecked()&&selected.valid()&&!clipcore::frame_divisor(globalRate(),selected)){
+                    pages->setCurrentIndex(mode);
+                    QMessageBox::warning(&dialog,tr("Bildrate nicht verfügbar"),tr("Bitte eine Bildrate wählen, die zum globalen OBS-Takt passt."));return;
+                }
+            }
+            for(int mode=0;mode<2;++mode){
+                const auto& f=fields[mode];if(f.busy)continue;
+                resolutionModes_[mode]=f.inherit->isChecked()?Recording:Manual;
+                manualWidths_[mode]=clipcore::portrait_resolution(uint32_t(f.width->value()),uint32_t(f.width->value())).width;
+                customFps_[mode]={uint32_t(f.fps->currentData(Qt::UserRole).toULongLong()),uint32_t(f.fps->currentData(Qt::UserRole+1).toULongLong())};
+            }
+            applyResolution();requestSave();dialog.accept();
         });
+        dialog.exec();
     }
     void syncPreview() {
         const bool active=preview_->isChecked() && dockTabActive_ && isVisible();
@@ -297,6 +421,13 @@ class ShortsDock final : public QWidget {
         return name;
     }
     void updateTools(){
+        if(settingsButton_)settingsButton_->setEnabled(ready_);
+        if(cameraButton_){
+            const QSignalBlocker blocker(cameraButton_);
+            cameraButton_->setChecked(camera_.active());
+            cameraButton_->setEnabled(ready_&&!camera_.stopping());
+            cameraButton_->setToolTip(camera_.active()?tr("Virtuelle Kamera (Live) stoppen"):tr("Virtuelle Kamera (Live) starten"));
+        }
         if(add_)add_->setEnabled(ready_&&std::any_of(selection().inputs().begin(),selection().inputs().end(),
             [this](const auto& x){return !selection().selected(x.uuid);}));
     }
@@ -407,8 +538,8 @@ class ShortsDock final : public QWidget {
     }
     void updateStatus(){
         if(!status_)return;
-        status_->setText(active_==Live?tr("Live · Vorschau (virtuelle Kamera folgt)\nShorts · %1").arg(outputs_.status()):
-                                       tr("Shorts · %1").arg(outputs_.status()));
+        status_->setText(tr("Live · Kamera: %1\nShorts · %2").arg(camera_.status(),outputs_.status()));
+        updateTools();
     }
     void editTransform(const QString& uuid){
         const int row=rowForUuid(uuid),v=videoIndex(row);
@@ -524,18 +655,9 @@ public:
         tabs_->setCurrentIndex(Shorts);
         layout->addWidget(tabs_);
         auto* header=new QHBoxLayout;
-        format_=new QToolButton(this);
-        format_->setText(tr("9:16 · 1080 × 1920"));
-        format_->setToolTip(tr("CaptureIQ Shorts %1 (Build %2.%3) · Auflösung wählen · Rechtsklick: Updates prüfen").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
-        auto* resolutionMenu=new QMenu(format_);
-        connect(resolutionMenu,&QMenu::aboutToShow,this,[this,resolutionMenu]{populateResolutionMenu(resolutionMenu);});
-        format_->setMenu(resolutionMenu);
-        format_->setPopupMode(QToolButton::InstantPopup);
-        format_->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(format_,&QToolButton::customContextMenuRequested,this,[this](const QPoint& pos){
-            QMenu menu(this);auto* check=menu.addAction(tr("Nach Updates suchen"));
-            if(menu.exec(format_->mapToGlobal(pos))==check)checkForUpdate();
-        });
+        format_=new QLabel(tr("9:16 · 1080 × 1920"),this);
+        format_->setWordWrap(true);
+        format_->setToolTip(tr("CaptureIQ %1 (Build %2.%3)").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
         header->addWidget(format_);
         header->addStretch();
         preview_=new QPushButton(tr("Vorschau starten"),this);
@@ -629,6 +751,47 @@ public:
         add_->setToolTip(tr("Quellen hinzufügen"));
         add_->setAccessibleName(tr("Quellen hinzufügen"));
         sourceTools->addWidget(add_);
+        cameraButton_=new QToolButton(sourceTools);
+        cameraButton_->setAutoRaise(true);cameraButton_->setCheckable(true);
+        cameraButton_->setAccessibleName(tr("Virtuelle Kamera (Live)"));
+        auto* mainWindow=static_cast<QWidget*>(obs_frontend_get_main_window());
+        auto cameraIcon=mainWindow->property("cameraIcon").value<QIcon>();
+        if(cameraIcon.isNull())cameraIcon=QIcon(QStringLiteral(":/res/images/sources/camera.svg"));
+        if(cameraIcon.isNull()){
+            cameraButton_->setText(tr("Kamera"));cameraButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        }else{
+            cameraButton_->setIcon(cameraIcon);cameraButton_->setIconSize(QSize(16,16));
+            cameraButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        }
+        sourceTools->addWidget(cameraButton_);
+        connect(cameraButton_,&QToolButton::clicked,this,[this]{
+            if(camera_.busy())camera_.stop();
+            else{
+                applyResolutionFor(Live);
+                if(!camera_.start(canvases_[Live]->snapshot(),requestedRate(Live)))
+                    QMessageBox::warning(this,tr("Virtuelle Kamera"),camera_.error());
+            }
+            syncOutputs();
+            if(camera_.busy())outputTimer_->start();
+        });
+        settingsButton_=new QToolButton(sourceTools);
+        settingsButton_->setAutoRaise(true);settingsButton_->setToolTip(tr("CaptureIQ-Einstellungen"));
+        settingsButton_->setAccessibleName(tr("CaptureIQ-Einstellungen"));
+        auto settingsIcon=mainWindow->property("settingsIcon").value<QIcon>();
+        if(settingsIcon.isNull())settingsIcon=QIcon(QStringLiteral(":/res/images/settings.svg"));
+        if(settingsIcon.isNull()){
+            QPixmap pixels(64,64);pixels.fill(Qt::transparent);
+            QPainter painter(&pixels);painter.setRenderHint(QPainter::Antialiasing);
+            painter.translate(32,32);painter.setPen(Qt::NoPen);
+            painter.setBrush(settingsButton_->palette().color(QPalette::ButtonText));
+            for(int i=0;i<8;++i){painter.drawRoundedRect(QRectF(-6,-29,12,16),2,2);painter.rotate(45);}
+            painter.drawEllipse(QRectF(-21,-21,42,42));
+            painter.setCompositionMode(QPainter::CompositionMode_Clear);painter.drawEllipse(QRectF(-9,-9,18,18));
+            painter.end();settingsIcon=QIcon(pixels);
+        }
+        settingsButton_->setIcon(settingsIcon);settingsButton_->setIconSize(QSize(16,16));settingsButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        sourceTools->addWidget(settingsButton_);
+        connect(settingsButton_,&QToolButton::clicked,this,[this]{showSettings();});
         layout->addWidget(sourceTools);
         connect(add_,&QToolButton::clicked,this,[this]{showAddPopup();});
         connect(tabs_,&QTabBar::currentChanged,this,[this](int mode){switchLayout(mode);});
@@ -684,6 +847,7 @@ public:
     }
     void requestSave(){
         if(outputs_.busy())outputs_.tick(canvases_[Shorts]->snapshot());
+        if(camera_.busy())camera_.tick(canvases_[Live]->snapshot());
         if(ready_)obs_frontend_save();
     }
     QString serialize(int mode){
@@ -712,6 +876,8 @@ public:
             obs_data_set_string(data,layoutKeys[mode],json.toUtf8().constData());
             obs_data_set_int(data,resolutionKeys[mode],resolutionModes_[mode]);
             obs_data_set_int(data,widthKeys[mode],manualWidths_[mode]);
+            obs_data_set_int(data,fpsNumKeys[mode],customFps_[mode].num);
+            obs_data_set_int(data,fpsDenKeys[mode],customFps_[mode].den);
         }
     }
     void clearLayout(){
@@ -723,14 +889,17 @@ public:
         updateTools();
     }
     void queueLayout(obs_data_t* data){
+        ++collectionRevision_;
         ready_=false;pending_=true;
         for(int mode=0;mode<2;++mode){
             savedJson_[mode]=QString::fromUtf8(obs_data_get_string(data,layoutKeys[mode]));
             const auto resolution=obs_data_get_int(data,resolutionKeys[mode]);
             resolutionModes_[mode]=obs_data_has_user_value(data,resolutionKeys[mode])&&resolution>=Recording&&resolution<=Manual?
-                static_cast<ResolutionMode>(resolution):(mode==Shorts?Recording:Manual);
+                static_cast<ResolutionMode>(resolution):Recording;
             const auto width=obs_data_get_int(data,widthKeys[mode]);
             manualWidths_[mode]=width>=180&&width<=4320?clipcore::portrait_resolution(uint32_t(width),uint32_t(width)).width:1080;
+            const auto num=obs_data_get_int(data,fpsNumKeys[mode]),den=obs_data_get_int(data,fpsDenKeys[mode]);
+            customFps_[mode]=num>0&&num<=UINT32_MAX&&den>0&&den<=UINT32_MAX?clipcore::reduced({uint32_t(num),uint32_t(den)}):clipcore::FrameRate{};
         }
         QTimer::singleShot(0,this,[this]{finishCollection();});
     }
@@ -755,7 +924,8 @@ public:
         pending_=false;ready_=true;updateTools();syncExistingOutputs();
     }
     void pauseForCollection(){
-        outputTimer_->stop();outputs_.shutdown();format_->setEnabled(true);
+        ++collectionRevision_;
+        outputTimer_->stop();camera_.shutdown();outputs_.shutdown();
         if(ready_){
             for(int mode=0;mode<2;++mode)savedJson_[mode]=serialize(mode);
             pending_=true;ready_=false;
@@ -764,7 +934,7 @@ public:
     }
     void resetCollection(){
         ready_=false;pending_=false;savedJson_={};clearLayout();
-        resolutionModes_={Recording,Manual};manualWidths_={1080,1080};applyResolution();
+        resolutionModes_={Recording,Recording};manualWidths_={1080,1080};customFps_={};applyResolution();
     }
     void bindDockVisibility() {
         // QDockWidget::visibilityChanged also fires when a tabified dock is
@@ -788,18 +958,18 @@ public:
         if(obs_frontend_replay_buffer_active()&&!outputs_.replaying())outputEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
     }
     void syncOutputs(){
+        camera_.tick(canvases_[Live]->snapshot());
         outputs_.tick(canvases_[Shorts]->snapshot());
         updateStatus();
-        format_->setEnabled(active_!=Shorts||!outputs_.busy());
-        if(!outputs_.busy()){outputTimer_->stop();applyResolution();}
+        if(!outputs_.busy()&&!camera_.busy()){outputTimer_->stop();applyResolution();}
     }
     void outputEvent(obs_frontend_event event){
         switch(event){
         case OBS_FRONTEND_EVENT_RECORDING_STARTED:
-            if(ready_&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvases_[Shorts]->snapshot());}
+            if(ready_&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvases_[Shorts]->snapshot(),requestedRate(Shorts));}
             break;
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
-            if(ready_&&!outputs_.replaying()){applyResolution();outputs_.startReplay(canvases_[Shorts]->snapshot());}
+            if(ready_&&!outputs_.replaying()){applyResolution();outputs_.startReplay(canvases_[Shorts]->snapshot(),requestedRate(Shorts));}
             break;
         case OBS_FRONTEND_EVENT_RECORDING_STOPPING:
         case OBS_FRONTEND_EVENT_RECORDING_STOPPED: outputs_.stopRecording();break;
@@ -807,14 +977,14 @@ public:
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: outputs_.stopReplay();break;
         case OBS_FRONTEND_EVENT_RECORDING_PAUSED: outputs_.pauseRecording(true);break;
         case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: outputs_.pauseRecording(false);break;
-        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: outputs_.shutdown();break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: ++collectionRevision_;camera_.shutdown();outputs_.shutdown();break;
         default:return;
         }
         syncOutputs();
-        if(outputs_.busy())outputTimer_->start();
+        if(outputs_.busy()||camera_.busy())outputTimer_->start();
     }
-    ~ShortsDock() override{outputs_.shutdown();stopUpdateCheck();}
-    void shutdown(){timer_->stop();outputTimer_->stop();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
+    ~ShortsDock() override{camera_.shutdown();outputs_.shutdown();stopUpdateCheck();}
+    void shutdown(){timer_->stop();outputTimer_->stop();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();
@@ -854,6 +1024,7 @@ bool obs_module_load(void) {
     if(!curlReady)blog(LOG_WARNING,"[CaptureIQ Shorts] Could not initialize system libcurl");
     blog(LOG_INFO,"[CaptureIQ Shorts] Loaded %s Build %d.%d",CAPTUREIQ_VERSION,CAPTUREIQ_BUILD,CAPTUREIQ_BUILD_ATTEMPT);
     captureiq::PortraitComposition::registerType();
+    captureiq::LiveCamera::registerType();
     dock=new ShortsDock;
     if(!obs_frontend_add_dock_by_id(dockId,"CaptureIQ Shorts",dock.data())) {
         delete dock.data();

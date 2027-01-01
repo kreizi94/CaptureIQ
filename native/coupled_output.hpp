@@ -1,5 +1,6 @@
 #pragma once
 #include "video_canvas.hpp"
+#include "../src/frame_rate.hpp"
 #include <obs-frontend-api.h>
 #include <QDir>
 #include <QFileInfo>
@@ -147,7 +148,7 @@ class CoupledOutput {
         }
         return true;
     }
-    bool start(Slot& slot,bool replay,VideoCanvas::Snapshot snapshot){
+    bool start(Slot& slot,bool replay,VideoCanvas::Snapshot snapshot,clipcore::FrameRate requested){
         poll(slot);
         if(slot.output){slot.error="Vorherige Ausgabe wird noch beendet";return false;}
         slot.error.clear();
@@ -159,6 +160,12 @@ class CoupledOutput {
         auto* globalVideo=obs_output_get_video_encoder(slot.global);
         if(!globalVideo)return fail(slot,"OBS-Videoencoder nicht verfügbar");
         if(!ensureCanvas(std::move(snapshot)))return fail(slot,"Keine aktive Videoquelle oder Hochformat-Leinwand nicht verfügbar");
+        const auto* videoInfo=video_output_get_info(obs_canvas_get_video(canvas_));
+        if(!videoInfo)return fail(slot,"OBS-Bildrate nicht verfügbar");
+        const clipcore::FrameRate globalRate{videoInfo->fps_num,videoInfo->fps_den};
+        const uint32_t divisor=requested.valid()?clipcore::frame_divisor(globalRate,requested):
+            std::max(1u,obs_encoder_get_frame_rate_divisor(globalVideo));
+        if(!divisor)return fail(slot,"Gewählte FPS passen nicht zum globalen OBS-Bildtakt. Bitte CaptureIQ-Einstellungen prüfen.");
         auto* settings=duplicate(obs_output_get_settings(slot.global));
         if(!configurePath(settings,replay)){obs_data_release(settings);return fail(slot,"Aufnahmeverzeichnis nicht verfügbar");}
         auto* name=replay?"CaptureIQ Shorts Replay":"CaptureIQ Shorts Recording";
@@ -170,14 +177,20 @@ class CoupledOutput {
         // main encoder, which must keep its horizontal video context.
         auto& other=replay?recording_:replay_;
         const bool sameVideo=other.output&&other.global&&!other.stopping&&
-            !obs_output_paused(other.output)&&obs_output_get_video_encoder(other.global)==globalVideo;
+            !obs_output_paused(other.output)&&obs_output_get_video_encoder(other.global)==globalVideo&&
+            obs_encoder_get_frame_rate_divisor(obs_output_get_video_encoder(other.output))==divisor;
         auto* vs=duplicate(obs_encoder_get_settings(globalVideo));
         const auto encoderName=QString(name)+" Video";
         auto* video=sameVideo?obs_encoder_get_ref(obs_output_get_video_encoder(other.output)):
             obs_video_encoder_create(obs_encoder_get_id(globalVideo),encoderName.toUtf8().constData(),vs,nullptr);
         obs_data_release(vs);
         if(!video)return fail(slot,"CaptureIQ-Videoencoder konnte nicht erstellt werden");
-        if(!sameVideo)obs_encoder_set_video(video,obs_canvas_get_video(canvas_));
+        if(!sameVideo){
+            if(!obs_encoder_set_frame_rate_divisor(video,divisor)){
+                obs_encoder_release(video);return fail(slot,"CaptureIQ-Bildrate konnte nicht eingestellt werden");
+            }
+            obs_encoder_set_video(video,obs_canvas_get_video(canvas_));
+        }
         obs_output_set_video_encoder(slot.output,video);
         obs_encoder_release(video);
         for(size_t track=0;track<MAX_AUDIO_MIXES;++track){
@@ -228,8 +241,8 @@ class CoupledOutput {
     }
 public:
     ~CoupledOutput(){shutdown();}
-    void startRecording(VideoCanvas::Snapshot s){start(recording_,false,std::move(s));}
-    void startReplay(VideoCanvas::Snapshot s){start(replay_,true,std::move(s));}
+    void startRecording(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){start(recording_,false,std::move(s),fps);}
+    void startReplay(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){start(replay_,true,std::move(s),fps);}
     void stopRecording(){stop(recording_);}
     void stopReplay(){stop(replay_);}
     void pauseRecording(bool pause){
