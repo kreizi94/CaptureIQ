@@ -51,6 +51,7 @@ class CoupledOutput {
         obs_output_t* output{};
         obs_output_t* global{};
         bool stopping{};
+        uint32_t frameRateDivisor{1};
         QString error;
         std::atomic_int stopCode{0};
         std::atomic_bool stopped{false};
@@ -72,7 +73,7 @@ class CoupledOutput {
                 obs_output_release(global);
             }
             savingConnected=false;saveRequested=false;
-            output=nullptr;global=nullptr;stopping=false;stopped=false;stopCode=0;
+            output=nullptr;global=nullptr;stopping=false;stopped=false;stopCode=0;frameRateDivisor=1;
         }
     };
     Slot recording_,replay_;
@@ -217,6 +218,7 @@ class CoupledOutput {
             signal_handler_connect(obs_output_get_signal_handler(slot.global),"saving",Slot::onSaving,&slot);
             slot.savingConnected=true;
         }
+        slot.frameRateDivisor=divisor;
         blog(LOG_INFO,"[CaptureIQ Shorts] %s started",name);
         return true;
     }
@@ -267,6 +269,9 @@ public:
         if(replay_.saveRequested.exchange(false))saveReplay();
         if(!recording_.output&&!replay_.output){clearCanvas();return;}
         if(composition_)composition_->replace(std::move(snapshot));
+    }
+    uint32_t displayFrameRateDivisor()const{
+        return recording_.output?recording_.frameRateDivisor:replay_.output?replay_.frameRateDivisor:1;
     }
     bool busy() const{return recording_.output||replay_.output;}
     bool recording() const{return recording_.output!=nullptr;}
