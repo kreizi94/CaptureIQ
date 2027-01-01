@@ -38,6 +38,10 @@
 #include <QFormLayout>
 #include <QDoubleSpinBox>
 #include <QToolButton>
+#include <QToolBar>
+#include <QIcon>
+#include <QPixmap>
+#include <QPainter>
 #include <QInputDialog>
 #include <util/config-file.h>
 #include <QMessageBox>
@@ -48,7 +52,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.9.0-dev"
+#define CAPTUREIQ_VERSION "0.9.1-dev"
 #endif
 #include "../src/source_selection.hpp"
 
@@ -104,7 +108,7 @@ class ShortsDock final : public QWidget {
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
     QPushButton* preview_;
-    QPushButton* add_{};
+    QToolButton* add_{};
     bool ready_{};
     bool pending_{};
     std::array<QString,2> savedJson_;
@@ -600,12 +604,33 @@ public:
             c->setChangedHandler([this]{requestSave();});
         }
         layers_=lists_[Shorts];
-        auto* sourceTools=new QHBoxLayout;
-        add_=new QPushButton(QStringLiteral("+"),this);
-        add_->setFixedWidth(32);add_->setToolTip(tr("Quellen hinzufügen"));
-        sourceTools->addWidget(add_);sourceTools->addStretch();
-        layout->addLayout(sourceTools);
-        connect(add_,&QPushButton::clicked,this,[this]{showAddPopup();});
+        // Reuse OBS's actual toolbar and icon theme, not a text "+" in a
+        // fixed-width push button (OBS's padding can completely clip it).
+        auto* sourceTools=new QToolBar(this);
+        sourceTools->setMovable(false);sourceTools->setFloatable(false);
+        sourceTools->setIconSize(QSize(16,16));
+        sourceTools->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        sourceTools->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Fixed);
+        add_=new QToolButton(sourceTools);
+        add_->setProperty("class",QStringLiteral("icon-plus"));
+        QIcon plus(QStringLiteral(":/res/images/plus.svg"));
+        if(plus.isNull()){
+            // Safe vector-like fallback for OBS builds without the resource.
+            QPixmap pixels(64,64);pixels.fill(Qt::transparent);
+            QPainter painter(&pixels);painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(QPen(add_->palette().color(QPalette::ButtonText),6,Qt::SolidLine,Qt::RoundCap));
+            painter.drawLine(18,32,46,32);painter.drawLine(32,18,32,46);
+            painter.end();plus=QIcon(pixels);
+        }
+        add_->setIcon(plus);
+        add_->setIconSize(QSize(16,16));
+        add_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        add_->setAutoRaise(true);
+        add_->setToolTip(tr("Quellen hinzufügen"));
+        add_->setAccessibleName(tr("Quellen hinzufügen"));
+        sourceTools->addWidget(add_);
+        layout->addWidget(sourceTools);
+        connect(add_,&QToolButton::clicked,this,[this]{showAddPopup();});
         connect(tabs_,&QTabBar::currentChanged,this,[this](int mode){switchLayout(mode);});
         status_=new QLabel(tr("Aufnahme: Inaktiv · Replay: Inaktiv"),this);
         status_->setWordWrap(true);status_->setToolTip(tr("Aufnahme und Replay folgen OBS automatisch. Audio stammt aus den globalen OBS-Aufnahmespuren. Dateien: Unterordner CaptureIQ Shorts."));layout->addWidget(status_);
