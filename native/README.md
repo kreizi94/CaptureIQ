@@ -1,4 +1,4 @@
-# CaptureIQ Shorts — 0.9.0-dev
+# CaptureIQ Shorts — 0.9.1-dev
 
 Experimenteller OBS-Dock-Adapter für Apple Silicon (OBS 33.1.0; Testinstallation 33.1.0-beta1), Windows x64 folgt. Der alte Bundle- und Dock-Schlüssel bleibt zur Aktualisierung erhalten.
 
@@ -26,7 +26,7 @@ GitHub Actions → **Native macOS dock (experimental)** → Run workflow (main),
 9. Aufnahme und Replay gleichzeitig nutzen; Aufnahme zuerst stoppen, Replay speichern, danach umgekehrt. OBS-Log auf Encoderfehler und verlorene Frames prüfen; auch Hybrid-MOV und pausierte Vorschau testen.
 10. OBS-Aufnahmepause (sofern verfügbar), Profil-/Szenensammlungswechsel und OBS-Neustart nach gestoppten Ausgaben testen. Die globale Aufnahme darf durch CaptureIQ-Fehler nicht beendet werden. Bei gemeinsamem Encoder ist eine isolierte Pause nicht möglich. Die Replay-Endzeit ist nicht framegenau garantiert. Benutzerdefinierte FFmpeg-Aufnahmen sind nicht unterstützt.
 
-SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.9.0-dev stehen aus.
+SDK-unabhängige Tests: tests/replay_test.cpp, tests/source_selection_test.cpp, tests/layout_geometry_test.cpp (C++17). Nativer macOS-/Windows-Build und Laufzeittest von 0.9.1-dev stehen aus.
 
 ## Normaler macOS-Installer
 Der Installer nutzt ausschließlich die aktuelle Benutzer-Domain und den bisherigen CaptureIQ-Bundle-Pfad. Er enthält keine Installationsskripte, deklariert OBS als zu schließende Anwendung und ersetzt das Plugin-Bundle, nicht die OBS-Szenensammlungen. Die CI prüft die tatsächliche Installation im Home-Verzeichnis des macOS-Runners. Die PKG ist eine experimentelle, noch nicht notarisierte Testversion; macOS kann eine einmalige manuelle Sicherheitsfreigabe pro Paket anfordern. Für die spätere öffentliche Distribution sind Developer-ID- und Installer-Signierung sowie Notarisierung weiterhin offen. Die frühere manuelle Skriptlösung wird nicht mehr mitgeliefert. Builds stehen direkt in GitHub Releases zur Verfügung.
@@ -38,3 +38,5 @@ Im OBS-Log muss `[CaptureIQ Shorts] Version check OK` erscheinen; Netzwerkfehler
 - Tabs Shorts und Live im selben Dock, getrennte Videoquellen, Auflösungen und Transformationen je Szenensammlung. Der Live-Tab startet leer bei 1080 × 1920. Die vorhandene Shorts-Anordnung wird unverändert übernommen; auf der Liste ist die oberste Ebene im Vordergrund. Auf dem Datenträger bleibt die alte Reihenfolge erhalten.
 - Reihenfolge durch Drag-and-drop; direkte Augen- und Schloss-Bedienung. Audio-Zeilen sind informativ, Audio-Routing erfolgt weiter über OBS.
 - Test: zwei verschiedene Quellenkombinationen anlegen, Ebene ganz nach vorne/ hinten ziehen (auch an Audio-Zeile vorbei), Quelle verbergen/sperren, Layout wechseln, OBS neu starten. Beide Layouts müssen unverändert wiederkommen. Während einer laufenden Aufnahme in Live wechseln und Live-Quellen ändern; die Shorts-Datei muss ausschließlich die Shorts-Komposition zeigen. Die virtuelle Kamera ist noch nicht implementiert.
+
+0.9.1: Quellenschaltflächen verwenden OBS-eigene Toolbar, Icon-Ressourcen und Theme-Klassen (`icon-plus`, `indicator-visibility`, `indicator-lock`). Keine feste Breite für den Plus-Button; Bedienung und Layoutspeicherung bleiben unverändert. Sichtprüfung mit Standard-/Hell-/Dunkel-Theme auf macOS erforderlich.
