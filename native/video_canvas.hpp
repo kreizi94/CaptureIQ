@@ -27,18 +27,17 @@
 #include "../src/layout_geometry.hpp"
 #include "../src/layer_order.hpp"
 #include "../src/preview_timing.hpp"
-#include "../src/performance.hpp"
+#include "../src/preview_reuse.hpp"
 
 class VideoCanvas final : public QWidget {
 public:
     using Source = std::shared_ptr<obs_source_t>;
     struct Layer { Source source; QString uuid; clipcore::Transform transform; bool visible{true}; bool locked{}; };
-    struct Snapshot { std::vector<Layer> layers; clipcore::CanvasSize size; };
-    using SnapshotPtr=std::shared_ptr<const Snapshot>;
+    struct Snapshot { std::vector<Layer> layers; clipcore::CanvasSize size; std::shared_ptr<clipcore::PreviewReuse> previewReuse; };
 private:
     mutable std::mutex mutex_;
     std::vector<Layer> layers_;
-    clipcore::SnapshotCache<Snapshot> snapshotCache_;
+    const std::shared_ptr<clipcore::PreviewReuse> previewReuse_=std::make_shared<clipcore::PreviewReuse>();
     // Never attach a native swapchain to the dock: Qt composites a bounded
     // preview image like any other widget, including while docking/tabbing.
     clipcore::CanvasSize canvasSize_{};
@@ -53,6 +52,7 @@ private:
     uint64_t frameSerial_{};
     std::atomic_bool repaintQueued_{false};
     uint64_t lastPaintedSerial_{},logBaseSerial_{},paintedFrames_{};
+    std::atomic_uint64_t reusedFrames_{0},directFrames_{0};
     std::chrono::steady_clock::time_point logStart_{};
     static constexpr uint32_t previewW=540,previewH=960;
     bool enabled_{};
@@ -92,7 +92,7 @@ private:
         rendering_=true;
         frameGate_.reset();nextStage_=0;
         {std::lock_guard<std::mutex> lock(frameMutex_);lastPaintedSerial_=logBaseSerial_=frameSerial_;}
-        paintedFrames_=0;logStart_=std::chrono::steady_clock::now();
+        paintedFrames_=0;reusedFrames_=0;directFrames_=0;logStart_=std::chrono::steady_clock::now();
         obs_add_main_rendered_callback(&VideoCanvas::renderPreview,this);
         update();
     }
@@ -118,7 +118,19 @@ private:
     static void renderPreview(void* param){
         auto* self=static_cast<VideoCanvas*>(param);
         // One preview per OBS tick (even with several video mixes), up to 60fps.
-        if(!self->frameGate_.accept(obs_get_video_frame_time()))return;
+        const auto frame=obs_get_video_frame_time();
+        auto* current=gs_get_render_target();
+        // Only sample the exact target marked by our own composition during
+        // this OBS tick. Never retain or dereference a past GPU texture.
+        const auto candidate=self->previewReuse_->choose(frame,current,true);
+        if(candidate==clipcore::PreviewPath::Wait)return;
+        bool reuse=false;
+        if(candidate==clipcore::PreviewPath::Reuse&&gs_get_color_space()==GS_CS_SRGB){
+            const auto format=gs_texture_get_color_format(current);
+            reuse=(format==GS_RGBA||format==GS_BGRA||format==GS_BGRX)&&
+                uint64_t(gs_texture_get_width(current))*16==uint64_t(gs_texture_get_height(current))*9;
+        }
+        if(!self->frameGate_.accept(frame))return;
         if(!self->target_)self->target_=gs_texrender_create(GS_BGRA,GS_ZS_NONE);
         auto& slot=self->staging_[self->nextStage_];
         self->nextStage_=(self->nextStage_+1)%self->staging_.size();
@@ -161,7 +173,18 @@ private:
         struct vec4 clear;
         vec4_set(&clear,0,0,0,1);
         gs_clear(GS_CLEAR_COLOR,&clear,1.0f,0);
-        draw(self,previewW,previewH);
+        if(reuse){
+            gs_ortho(0.0f,float(previewW),0.0f,float(previewH),-100.0f,100.0f);
+            gs_matrix_identity();
+            gs_enable_blending(false);
+            auto* effect=obs_get_base_effect(OBS_EFFECT_DEFAULT);
+            gs_effect_set_texture(gs_effect_get_param_by_name(effect,"image"),current);
+            while(gs_effect_loop(effect,"Draw"))gs_draw_sprite(current,0,previewW,previewH);
+            ++self->reusedFrames_;
+        }else{
+            draw(self,previewW,previewH);
+            ++self->directFrames_;
+        }
         gs_blend_state_pop();
         gs_enable_framebuffer_srgb(oldSrgb);
         gs_set_linear_srgb(oldLinear);
@@ -172,16 +195,16 @@ private:
         }
     }
     static void draw(VideoCanvas* self,uint32_t cx,uint32_t cy){
-        const auto snapshot=self->snapshot();
-        drawSnapshot(*snapshot,snapshot->size,cx,cy);
+        drawSnapshot(self->snapshot(),cx,cy);
     }
 public:
-    SnapshotPtr snapshot() const {
+    Snapshot snapshot() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return snapshotCache_.get([this]{return Snapshot{layers_,canvasSize_};});
+        return {layers_,canvasSize_,previewReuse_};
     }
-    static void drawSnapshot(const Snapshot& snapshot,clipcore::CanvasSize size,uint32_t cx,uint32_t cy){
+    static void drawSnapshot(const Snapshot& snapshot,uint32_t cx,uint32_t cy){
         const auto& layers=snapshot.layers;
+        const auto size=snapshot.size;
         const float canvasW=float(size.width),canvasH=float(size.height);
         auto view=clipcore::viewport(cx,cy,ratio);
         if(view.w<1||view.h<1)return;
@@ -237,8 +260,9 @@ protected:
                 const auto now=std::chrono::steady_clock::now();
                 const double elapsed=std::chrono::duration<double>(now-logStart_).count();
                 if(elapsed>=5.0){
-                    blog(LOG_INFO,"[CaptureIQ Shorts] Preview FPS: %.1f displayed / %.1f rendered (OBS %.1f)",
-                        double(paintedFrames_)/elapsed,double(serial-logBaseSerial_)/elapsed,obs_get_active_fps());
+                    blog(LOG_INFO,"[CaptureIQ Shorts] Preview FPS: %.1f displayed / %.1f rendered (OBS %.1f); paths: %llu reused, %llu direct",
+                        double(paintedFrames_)/elapsed,double(serial-logBaseSerial_)/elapsed,obs_get_active_fps(),
+                        static_cast<unsigned long long>(reusedFrames_.exchange(0)),static_cast<unsigned long long>(directFrames_.exchange(0)));
                     logStart_=now;logBaseSerial_=serial;paintedFrames_=0;
                 }
             }
@@ -349,7 +373,7 @@ protected:
                 const auto snapped=clipcore::snap_move(dragOriginal_,dx,dy,bypass?0:std::min(.05,8/v.w),bypass?0:std::min(.05,8/v.h));
                 t=snapped.transform;snapX_=snapped.x;snapY_=snapped.y;
             }
-            if(clipcore::valid_transform(t)){layers_[size_t(selected_)].transform=t;snapshotCache_.invalidate();}
+            if(clipcore::valid_transform(t))layers_[size_t(selected_)].transform=t;
         }
         update();e->accept();return true;
     }
@@ -376,7 +400,7 @@ protected:
                 auto& l=layers_[size_t(selected_)];
                 if(l.visible&&!l.locked){
                     auto t=clipcore::nudge_transform(l.transform,dx,dy,canvasSize_);
-                    if(clipcore::valid_transform(t)){l.transform=t;snapshotCache_.invalidate();moved=true;}
+                    if(clipcore::valid_transform(t)){l.transform=t;moved=true;}
                 }
             }
         }
@@ -396,13 +420,13 @@ public:
     }
     ~VideoCanvas() override{shutdown();}
     void setPreview(bool on){enabled_=on;if(on)startRendering();else stopRendering();}
-    void shutdown(){enabled_=false;stopRendering();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();snapshotCache_.invalidate();}
+    void shutdown(){enabled_=false;stopRendering();std::lock_guard<std::mutex> lock(mutex_);layers_.clear();}
     clipcore::CanvasSize canvasSize() const{
         std::lock_guard<std::mutex> lock(mutex_);return canvasSize_;
     }
     void setCanvasSize(clipcore::CanvasSize size){
         if(!clipcore::valid_canvas_size(size))return;
-        std::lock_guard<std::mutex> lock(mutex_);if(canvasSize_.width!=size.width||canvasSize_.height!=size.height){canvasSize_=size;snapshotCache_.invalidate();}
+        std::lock_guard<std::mutex> lock(mutex_);canvasSize_=size;
     }
     void setSelectionHandler(std::function<void(int)> f){selectionChanged_=std::move(f);}
     void select(int row){std::lock_guard<std::mutex> lock(mutex_);selected_=row;dragging_=false;cropDragging_=false;clearGuides();update();}
@@ -410,12 +434,12 @@ public:
     void setContextHandler(std::function<void(int,QPoint)> f){contextRequested_=std::move(f);}
     bool layerVisible(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].visible;}
     bool layerLocked(int i)const{std::lock_guard<std::mutex> lock(mutex_);return i>=0&&size_t(i)<layers_.size()&&layers_[size_t(i)].locked;}
-    void setLayerLocked(int i,bool locked){std::lock_guard<std::mutex> lock(mutex_);if(i>=0&&size_t(i)<layers_.size()){layers_[size_t(i)].locked=locked;snapshotCache_.invalidate();}dragging_=false;cropDragging_=false;clearGuides();}
+    void setLayerLocked(int i,bool locked){std::lock_guard<std::mutex> lock(mutex_);if(i>=0&&size_t(i)<layers_.size())layers_[size_t(i)].locked=locked;dragging_=false;cropDragging_=false;clearGuides();}
     void setLayerVisible(int i,bool visible){
         Source source;
         {std::lock_guard<std::mutex> lock(mutex_);
          if(i<0||size_t(i)>=layers_.size()||layers_[size_t(i)].visible==visible)return;
-         auto& l=layers_[size_t(i)];l.visible=visible;source=l.source;snapshotCache_.invalidate();}
+         auto& l=layers_[size_t(i)];l.visible=visible;source=l.source;}
         if(showing_){if(visible)obs_source_inc_showing(source.get());else obs_source_dec_showing(source.get());}
     }
     double sourceAspect(int i)const{
@@ -431,12 +455,12 @@ public:
     void setTransform(int i,const clipcore::Transform& t){
         if(!clipcore::valid_transform(t))return;
         std::lock_guard<std::mutex> lock(mutex_);
-        if(i>=0&&size_t(i)<layers_.size()){layers_[size_t(i)].transform=t;snapshotCache_.invalidate();}
+        if(i>=0&&size_t(i)<layers_.size())layers_[size_t(i)].transform=t;
     }
     void resetCrop(){
         {std::lock_guard<std::mutex> lock(mutex_);
          if(selected_<0||size_t(selected_)>=layers_.size())return;
-         layers_[size_t(selected_)].transform.crop={};snapshotCache_.invalidate();}
+         layers_[size_t(selected_)].transform.crop={};}
         if(changed_)changed_();
     }
     bool add(const QString& uuid){
@@ -445,7 +469,7 @@ public:
         {std::lock_guard<std::mutex> lock(mutex_);
          if(std::any_of(layers_.begin(),layers_.end(),[&](const Layer& l){return l.uuid==uuid;}))return false;
          auto r=clipcore::initial_layer(h?double(w)/h:16.0/9.0,layers_.size());
-         layers_.push_back({s,uuid,{r,{}}});snapshotCache_.invalidate();}
+         layers_.push_back({s,uuid,{r,{}}});}
         if(showing_)obs_source_inc_showing(s.get());
         return true;
     }
@@ -454,20 +478,19 @@ public:
         {std::lock_guard<std::mutex> lock(mutex_);
          if(i<0||static_cast<size_t>(i)>=layers_.size())return;
          old=layers_[static_cast<size_t>(i)].source;wasVisible=layers_[static_cast<size_t>(i)].visible;
-         layers_.erase(layers_.begin()+i);snapshotCache_.invalidate();}
+         layers_.erase(layers_.begin()+i);}
         if(showing_&&wasVisible)obs_source_dec_showing(old.get());
         select(-1);
     }
     bool moveLayer(int from,int to){
         std::lock_guard<std::mutex> lock(mutex_);
         if(from<0||to<0||static_cast<size_t>(from)>=layers_.size()||static_cast<size_t>(to)>=layers_.size())return false;
-        std::swap(layers_[static_cast<size_t>(from)],layers_[static_cast<size_t>(to)]);snapshotCache_.invalidate();
+        std::swap(layers_[static_cast<size_t>(from)],layers_[static_cast<size_t>(to)]);
         selected_=to;dragging_=false;cropDragging_=false;clearGuides();return true;
     }
     bool reorder(const std::vector<QString>& backToFront){
         std::lock_guard<std::mutex> lock(mutex_);
         if(!clipcore::reorder_layers(layers_,backToFront,[](const auto& l){return l.uuid;}))return false;
-        snapshotCache_.invalidate();
         selected_=-1;dragging_=false;cropDragging_=false;clearGuides();update();
         return true;
     }
@@ -480,7 +503,7 @@ public:
         if(selected_<0||size_t(selected_)>=layers_.size())return;
         auto& t=layers_[size_t(selected_)].transform;
         auto v=clipcore::visible_rect(t);
-        t=clipcore::move_transform(clipcore::scale_transform(t,factor,v.x+v.w/2,v.y+v.h/2),0,0);snapshotCache_.invalidate();}
+        t=clipcore::move_transform(clipcore::scale_transform(t,factor,v.x+v.w/2,v.y+v.h/2),0,0);}
         if(changed_)changed_();
     }
 };
