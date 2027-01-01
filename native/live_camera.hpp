@@ -114,22 +114,22 @@ public:
         if(!error_.isEmpty())return QStringLiteral("Fehler: ")+error_;
         return QStringLiteral("Inaktiv");
     }
-    bool start(VideoCanvas::Snapshot snapshot,clipcore::FrameRate requested={}){
+    bool start(VideoCanvas::SnapshotPtr snapshot,clipcore::FrameRate requested={}){
         if(busy())return false;
         error_.clear();
 #ifndef __APPLE__
         return fail(QStringLiteral("Virtuelle Kamera auf dieser Plattform nicht unterstützt"));
 #else
         if(competingCamera())return fail(QStringLiteral("Bitte zuerst die virtuelle Kamera von OBS bzw. Aitum beenden."));
-        if(std::none_of(snapshot.layers.begin(),snapshot.layers.end(),[](const auto& layer){return layer.visible;}))
+        if(!snapshot||std::none_of(snapshot->layers.begin(),snapshot->layers.end(),[](const auto& layer){return layer.visible;}))
             return fail(QStringLiteral("Bitte zuerst eine sichtbare Videoquelle unter Live hinzufügen."));
         obs_video_info video{};
         if(!obs_get_video_info(&video))return fail(QStringLiteral("OBS-Video nicht verfügbar"));
         const clipcore::FrameRate globalRate{video.fps_num,video.fps_den};
         const uint32_t divisor=requested.valid()?clipcore::frame_divisor(globalRate,requested):1;
         if(!divisor)return fail(QStringLiteral("Gewählte FPS passen nicht zum globalen OBS-Bildtakt. Bitte CaptureIQ-Einstellungen prüfen."));
-        video.base_width=video.output_width=snapshot.size.width;
-        video.base_height=video.output_height=snapshot.size.height;
+        video.base_width=video.output_width=snapshot->size.width;
+        video.base_height=video.output_height=snapshot->size.height;
         video.output_format=VIDEO_FORMAT_NV12;
         video.colorspace=VIDEO_CS_709;video.range=VIDEO_RANGE_PARTIAL;video.gpu_conversion=true;
         canvas_=obs_canvas_create_private("CaptureIQ Live",&video,EPHEMERAL);
@@ -138,7 +138,7 @@ public:
         if(!source_)return fail(QStringLiteral("Live-Komposition konnte nicht erstellt werden"));
         composition_=static_cast<PortraitComposition*>(obs_obj_get_data(source_));
         if(!composition_)return fail(QStringLiteral("Live-Komposition nicht verfügbar"));
-        composition_->size=snapshot.size;
+        composition_->size=snapshot->size;
         composition_->replace(std::move(snapshot));obs_canvas_set_channel(canvas_,0,source_);
         auto* settings=obs_data_create();
         obs_data_set_int(settings,"frame_divisor",divisor);
@@ -159,7 +159,7 @@ public:
     void stop(){
         if(output_&&!stopping_){stopping_=true;obs_output_stop(output_);}
     }
-    void tick(VideoCanvas::Snapshot snapshot){
+    void tick(VideoCanvas::SnapshotPtr snapshot){
         if(stopped_.exchange(false)){release();return;}
         if(active()){
             if(competingCamera()){
