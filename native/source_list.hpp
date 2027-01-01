@@ -2,7 +2,8 @@
 #include <QListWidget>
 #include <QStyledItemDelegate>
 #include <QPainter>
-#include <QPainterPath>
+#include <QCheckBox>
+#include <QStyleOptionButton>
 #include <QStyle>
 #include <algorithm>
 #include <QMouseEvent>
@@ -19,8 +20,33 @@ constexpr int visibleRole=Qt::UserRole+2;
 constexpr int lockedRole=Qt::UserRole+3;
 
 class SourceDelegate final : public QStyledItemDelegate {
+    QCheckBox* visibility_{};
+    QCheckBox* lock_{};
+    static QCheckBox* indicator(QWidget* parent,const QString& themeClass){
+        auto* box=new QCheckBox(parent);
+        box->setProperty("class",QStringLiteral("checkbox-icon ")+themeClass);
+        box->setFocusPolicy(Qt::NoFocus);
+        box->hide();box->ensurePolished();
+        return box;
+    }
+    static void drawIndicator(QPainter* painter,QCheckBox* box,QPoint center,bool checked){
+        // Draw the same themed checkbox primitive as the OBS Sources dock.
+        // OBS supplies the correct visible/invisible and locked/unlocked
+        // resources and sizes, including custom/Light/Dark themes.
+        QStyleOptionButton state;
+        state.initFrom(box);
+        state.state&=~(QStyle::State_On|QStyle::State_Off|QStyle::State_NoChange|QStyle::State_HasFocus|QStyle::State_MouseOver);
+        state.state|=checked?QStyle::State_On:QStyle::State_Off;
+        const int width=box->style()->pixelMetric(QStyle::PM_IndicatorWidth,&state,box);
+        const int height=box->style()->pixelMetric(QStyle::PM_IndicatorHeight,&state,box);
+        state.rect=QRect(0,0,width,height);
+        state.rect.moveCenter(center);
+        box->style()->drawPrimitive(QStyle::PE_IndicatorCheckBox,&state,painter,box);
+    }
 public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    explicit SourceDelegate(QWidget* parent):QStyledItemDelegate(parent),
+        visibility_(indicator(parent,QStringLiteral("indicator-visibility"))),
+        lock_(indicator(parent,QStringLiteral("indicator-lock"))){}
     static constexpr int buttonWidth=26;
     static constexpr int controlsWidth=2*buttonWidth+4;
     QSize sizeHint(const QStyleOptionViewItem& option,const QModelIndex& index) const override {
@@ -36,26 +62,11 @@ public:
             painter->fillRect(option.rect,option.palette.highlight());
         QStyledItemDelegate::paint(painter,textOption,index);
         if(video){
-            painter->setRenderHint(QPainter::Antialiasing);
-            const auto ink=option.palette.color((option.state & QStyle::State_Selected)?QPalette::HighlightedText:QPalette::Text);
-            QPen pen(ink,1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin);
-            painter->setPen(pen);painter->setBrush(Qt::NoBrush);
-            const qreal y=option.rect.center().y()+.5;
-            const qreal eye=option.rect.right()-buttonWidth*1.5-2;
-            QPainterPath outline;
-            outline.moveTo(eye-8,y);outline.quadTo(eye,y-9,eye+8,y);outline.quadTo(eye,y+9,eye-8,y);
-            painter->drawPath(outline);painter->drawEllipse(QPointF(eye,y),2.6,2.6);
-            if(!index.data(visibleRole).toBool())painter->drawLine(QPointF(eye-8,y+7),QPointF(eye+8,y-7));
-            const qreal lock=option.rect.right()-buttonWidth*.5-2;
-            const bool locked=index.data(lockedRole).toBool();
-            QRectF body(lock-5,y-1,10,8);
-            if(locked)painter->setBrush(QBrush(ink));else painter->setBrush(Qt::NoBrush);painter->drawRoundedRect(body,1.4,1.4);
-            painter->setBrush(Qt::NoBrush);
-            QPainterPath shackle;
-            shackle.moveTo(lock-3,y-1);shackle.lineTo(lock-3,y-5);
-            shackle.cubicTo(lock-3,y-10,lock+3,y-10,lock+3,y-5);
-            shackle.lineTo(lock+3,locked?y-1:y-4);
-            painter->drawPath(shackle);
+            const int y=option.rect.center().y();
+            const int eye=option.rect.right()-buttonWidth*3/2-2;
+            const int lock=option.rect.right()-buttonWidth/2-2;
+            drawIndicator(painter,visibility_,QPoint(eye,y),index.data(visibleRole).toBool());
+            drawIndicator(painter,lock_,QPoint(lock,y),index.data(lockedRole).toBool());
         }
         painter->restore();
     }
