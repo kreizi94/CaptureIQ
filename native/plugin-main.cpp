@@ -48,6 +48,9 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QGroupBox>
+#include <QStyle>
+#include <QFontMetrics>
+#include <QEvent>
 #include <util/config-file.h>
 #include <QMessageBox>
 #ifndef CAPTUREIQ_BUILD
@@ -57,9 +60,10 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.10.1-dev"
+#define CAPTUREIQ_VERSION "0.11.0-dev"
 #endif
 #include "../src/source_selection.hpp"
+#include "../src/output_mode.hpp"
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) {
@@ -98,6 +102,34 @@ public:
     }
     QStackedWidget* stack() const { return stack_; }
 };
+// A single-line readout must never increase the dock minimum width or
+// break a unit onto its own line. Very narrow docks elide at the end.
+class CompactFormatLabel final : public QLabel {
+    QString fullText_;
+    void refreshText(){
+        const int room=std::max(0,contentsRect().width());
+        QLabel::setText(fontMetrics().elidedText(fullText_,Qt::ElideRight,room));
+    }
+protected:
+    void resizeEvent(QResizeEvent* event)override{
+        QLabel::resizeEvent(event);refreshText();
+    }
+    void changeEvent(QEvent* event)override{
+        QLabel::changeEvent(event);
+        if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)refreshText();
+    }
+public:
+    explicit CompactFormatLabel(QWidget* parent):QLabel(parent){
+        setWordWrap(false);setMinimumWidth(0);
+        setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        setTextFormat(Qt::PlainText);
+    }
+    void setCompactText(const QString& text,const QString& details){
+        fullText_=text;
+        setAccessibleName(fullText_);
+        setToolTip(details);refreshText();
+    }
+};
 class ShortsDock final : public QWidget {
     static constexpr int Shorts=0,Live=1;
     int active_=Shorts;
@@ -113,10 +145,17 @@ class ShortsDock final : public QWidget {
     QTimer* outputTimer_{};
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
-    QPushButton* preview_;
+    QToolButton* preview_;
     QToolButton* add_{};
     QToolButton* cameraButton_{};
     bool ready_{};
+    bool frontendReady_{};
+    bool frontendLoaded_{};
+    clipcore::OutputMode recordMode_{clipcore::OutputMode::Automatic},replayMode_{clipcore::OutputMode::Automatic};
+    QWidget* manualRow_{};
+    QToolButton* recordManual_{};
+    QToolButton* replayManual_{};
+    QToolButton* saveManualReplay_{};
     bool pending_{};
     std::array<QString,2> savedJson_;
     static constexpr const char* layoutKeys[2]={"captureiq_shorts_layout_v1","captureiq_live_layout_v1"};
@@ -129,7 +168,7 @@ class ShortsDock final : public QWidget {
     std::array<int,2> manualWidths_{1080,1080};
     std::array<clipcore::FrameRate,2> customFps_{};
     QToolButton* settingsButton_{};
-    QLabel* format_{};
+    CompactFormatLabel* format_{};
     unsigned collectionRevision_{};
     QLabel* status_{};
     QTimer* timer_;
@@ -140,6 +179,9 @@ class ShortsDock final : public QWidget {
     bool updateStopping_{};
     std::future<captureiq::UpdateHttpResult> updateFuture_;
     QString updateTag_;
+    QPointer<QPushButton> manualUpdateButton_;
+    QPointer<QLabel> manualUpdateStatus_;
+    bool manualUpdatePending_{};
     bool dockTabActive_{true};
     static clipcore::CanvasSize recordingSize(const obs_video_info& video){
         uint32_t w=video.output_width,h=video.output_height;
@@ -209,10 +251,11 @@ class ShortsDock final : public QWidget {
         const auto requested=requestedRate(active_);
         const auto rate=requested.valid()?requested:clipcore::divided(global,active_==Shorts?recordingDivisor():1);
         const auto fps=requested.valid()&&!clipcore::frame_divisor(global,requested)?tr("FPS nicht verfügbar"):tr("%1 FPS").arg(fpsText(rate));
-        format_->setText(tr("9:16 · %1 × %2 · %3").arg(size.width).arg(size.height).arg(fps));
+        const auto text=tr("%1 × %2 · %3").arg(size.width).arg(size.height).arg(fps);
+        format_->setCompactText(text,tr("9:16 · %1\nCaptureIQ %2 (Build %3.%4)").arg(text).arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
     }
     void showSettings(){
-        if(!ready_)return;
+        if(!ready_||!frontendReady_)return;
         const auto revision=collectionRevision_;
         QDialog dialog(this);
         dialog.setWindowTitle(tr("CaptureIQ – Einstellungen"));
@@ -227,6 +270,8 @@ class ShortsDock final : public QWidget {
             bool busy{};
         };
         std::array<Page,2> fields{};
+        QComboBox* recordModeBox=nullptr;
+        QComboBox* replayModeBox=nullptr;
         const auto global=globalRate();
         for(int mode=0;mode<2;++mode){
             auto& field=fields[mode];
@@ -279,8 +324,26 @@ class ShortsDock final : public QWidget {
             field.fps->setCurrentIndex(selected);
             form->addRow(tr("Bildrate"),field.fps);
             layout->addLayout(form);
-            auto* hint=new QLabel(tr("Die Bildrate muss dem globalen OBS-Takt oder einem ganzzahligen Teiler entsprechen. Auflösung bleibt 9:16."),page);
+            auto* hint=new QLabel(tr("Die verfügbaren Bildraten richten sich nach den globalen OBS-Einstellungen."),page);
             hint->setWordWrap(true);layout->addWidget(hint);
+            if(mode==Shorts){
+                auto* group=new QGroupBox(tr("Aufnahme & Replay"),page);
+                auto* groupForm=new QFormLayout(group);
+                auto makeMode=[&](clipcore::OutputMode current){
+                    auto* box=new QComboBox(group);
+                    box->addItem(tr("Automatisch mit OBS"),int(clipcore::OutputMode::Automatic));
+                    box->addItem(tr("Manuell"),int(clipcore::OutputMode::Manual));
+                    box->addItem(tr("Deaktiviert"),int(clipcore::OutputMode::Disabled));
+                    box->setCurrentIndex(int(current));box->setEnabled(!field.busy);
+                    return box;
+                };
+                recordModeBox=makeMode(recordMode_);replayModeBox=makeMode(replayMode_);
+                groupForm->addRow(tr("Aufnahme"),recordModeBox);
+                groupForm->addRow(tr("Replay-Puffer"),replayModeBox);
+                auto* modeHelp=new QLabel(tr("Manuell: eigenständiger Start im Dock. Für manuelle Ausgaben wird derzeit der erweiterte OBS-Ausgabemodus mit eigenem Aufnahmeencoder benötigt."),group);
+                modeHelp->setWordWrap(true);groupForm->addRow(modeHelp);
+                layout->addWidget(group);
+            }
             if(field.busy){
                 auto* running=new QLabel(tr("Ausgabe läuft. Zum Ändern zuerst die Ausgabe beenden."),page);
                 running->setWordWrap(true);layout->addWidget(running);
@@ -296,13 +359,20 @@ class ShortsDock final : public QWidget {
         }
         pages->setCurrentIndex(active_);
         auto* updates=new QPushButton(tr("Nach Updates suchen"),&dialog);
-        connect(updates,&QPushButton::clicked,&dialog,[this]{checkForUpdate();});
+        manualUpdateButton_=updates;
+        auto* manualUpdateLabel=new QLabel(&dialog);
+        manualUpdateLabel->setWordWrap(true);manualUpdateLabel->setOpenExternalLinks(false);
+        manualUpdateLabel->setTextInteractionFlags(Qt::LinksAccessibleByMouse|Qt::LinksAccessibleByKeyboard);
+        manualUpdateLabel->hide();manualUpdateStatus_=manualUpdateLabel;
+        connect(updates,&QPushButton::clicked,&dialog,[this]{checkForUpdate(true);});
+        connect(manualUpdateLabel,&QLabel::linkActivated,&dialog,[this](const QString&){openUpdateInstaller();});
         root->addWidget(updates,0,Qt::AlignLeft);
+        root->addWidget(manualUpdateLabel);
         auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
         root->addWidget(buttons);
         connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
         connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
-            if(!ready_||revision!=collectionRevision_){dialog.reject();return;}
+            if(!ready_||!frontendReady_||revision!=collectionRevision_){dialog.reject();return;}
             for(int mode=0;mode<2;++mode){
                 const auto& f=fields[mode];
                 if(f.busy)continue;
@@ -321,22 +391,66 @@ class ShortsDock final : public QWidget {
                 manualWidths_[mode]=clipcore::portrait_resolution(uint32_t(f.width->value()),uint32_t(f.width->value())).width;
                 customFps_[mode]={uint32_t(f.fps->currentData(Qt::UserRole).toULongLong()),uint32_t(f.fps->currentData(Qt::UserRole+1).toULongLong())};
             }
-            applyResolution();requestSave();dialog.accept();
+            if(!fields[Shorts].busy){
+                recordMode_=clipcore::output_mode(recordModeBox->currentData().toInt());
+                replayMode_=clipcore::output_mode(replayModeBox->currentData().toInt());
+            }
+            applyResolution();requestSave();updateTools();updateStatus();dialog.accept();
         });
-        dialog.exec();
+        const bool accepted=dialog.exec()==QDialog::Accepted;
+        manualUpdatePending_=false;
+        manualUpdateButton_=nullptr;manualUpdateStatus_=nullptr;
+        if(accepted)syncExistingOutputs();
+    }
+    void updatePreviewButton(bool on){
+        if(!preview_)return;
+        const auto text=on?tr("Vorschau pausieren"):tr("Vorschau starten");
+        preview_->setToolTip(text);preview_->setAccessibleName(text);
+        // Use OBS's existing theme classes; standard media icons are fallback.
+        const auto icon=QIcon(on?QStringLiteral(":/res/images/media/media_pause.svg"):QStringLiteral(":/res/images/media/media_play.svg"));
+        preview_->setIcon(icon.isNull()?preview_->style()->standardIcon(on?QStyle::SP_MediaPause:QStyle::SP_MediaPlay):icon);
+        preview_->setProperty("class",on?QStringLiteral("icon-media-pause"):QStringLiteral("icon-media-play"));
+        preview_->style()->unpolish(preview_);preview_->style()->polish(preview_);
     }
     void syncPreview() {
         const bool active=preview_->isChecked() && dockTabActive_ && isVisible();
         if(active){stack_->setCurrentWidget(canvas_);canvas_->setPreview(true);}
         else{canvas_->setPreview(false);stack_->setCurrentIndex(0);}
     }
-    void checkForUpdate() {
-        if(updateStopping_||!curlReady||updateFuture_.valid())return;
+    void openUpdateInstaller(){
+        if(updateTag_.isEmpty())return;
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kreizi94/CaptureIQ/releases/download/%1/CaptureIQ-Shorts-macOS-arm64.pkg").arg(updateTag_)));
+    }
+    void finishManualUpdate(const QString& message,bool available=false){
+        if(!manualUpdatePending_)return;
+        manualUpdatePending_=false;
+        if(manualUpdateButton_)manualUpdateButton_->setEnabled(true);
+        if(manualUpdateStatus_){
+            manualUpdateStatus_->setTextFormat(available?Qt::RichText:Qt::PlainText);
+            manualUpdateStatus_->setText(available?QStringLiteral("<a href=\"update\">%1</a>").arg(message.toHtmlEscaped()):message);
+            manualUpdateStatus_->show();
+        }
+    }
+    void checkForUpdate(bool manual=false) {
+        if(manual){
+            manualUpdatePending_=true;
+            if(manualUpdateButton_)manualUpdateButton_->setEnabled(false);
+            if(manualUpdateStatus_){
+                manualUpdateStatus_->setTextFormat(Qt::PlainText);
+                manualUpdateStatus_->setText(tr("Suche nach Updates …"));manualUpdateStatus_->show();
+            }
+        }
+        if(updateStopping_||!curlReady){
+            finishManualUpdate(tr("Updateprüfung derzeit nicht verfügbar."));return;
+        }
+        // A manual click joins an in-flight automatic check instead of
+        // starting a second network request or silently ignoring the user.
+        if(updateFuture_.valid())return;
         updateCancelled_=false;
         try{
             updateFuture_=std::async(std::launch::async,[this]{return captureiq::fetchReleases(updateCancelled_);});
             updateResultTimer_->start();
-        }catch(const std::exception& e){blog(LOG_WARNING,"[CaptureIQ Shorts] Update worker could not start: %s",e.what());updateTimer_->start(120000);}
+        }catch(const std::exception& e){blog(LOG_WARNING,"[CaptureIQ Shorts] Update worker could not start: %s",e.what());updateTimer_->start(120000);finishManualUpdate(tr("Updateprüfung konnte nicht gestartet werden."));}
     }
     void pollUpdateResult() {
         if(updateStopping_||!updateFuture_.valid()||updateFuture_.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
@@ -347,13 +461,14 @@ class ShortsDock final : public QWidget {
         if(!result.ok()){
             blog(LOG_WARNING,"[CaptureIQ Shorts] Version check failed: HTTP %ld, %s",result.status,result.error.c_str());
             updateTimer_->start(result.status==403||result.status==429?1800000:120000);
+            finishManualUpdate(result.status==403||result.status==429?tr("Updateprüfung vorübergehend begrenzt. Bitte später erneut versuchen."):tr("Updateprüfung fehlgeschlagen. Bitte später erneut versuchen."));
             return;
         }
         QJsonParseError error{};
         const auto doc=QJsonDocument::fromJson(QByteArray::fromStdString(result.body),&error);
         if(error.error!=QJsonParseError::NoError||!doc.isArray()){
             blog(LOG_WARNING,"[CaptureIQ Shorts] Invalid GitHub release response");
-            updateTimer_->start(120000);return;
+            updateTimer_->start(120000);finishManualUpdate(tr("Updateprüfung fehlgeschlagen: ungültige Serverantwort."));return;
         }
         static const QRegularExpression tagPattern(QStringLiteral("^macos-dev-([1-9][0-9]*)-([1-9][0-9]*)$"));
         int bestBuild=CAPTUREIQ_BUILD, bestAttempt=CAPTUREIQ_BUILD_ATTEMPT;
@@ -385,6 +500,8 @@ class ShortsDock final : public QWidget {
         }
         updateTag_=bestTag;
         updateLink_->setVisible(!updateTag_.isEmpty());
+        if(updateTag_.isEmpty())finishManualUpdate(tr("CaptureIQ ist auf dem neuesten Stand.")); 
+        else finishManualUpdate(tr("Update verfügbar, jetzt aktualisieren"),true);
 
         blog(LOG_INFO,"[CaptureIQ Shorts] Version check OK; installed %s Build %d.%d; %s",
              CAPTUREIQ_VERSION,CAPTUREIQ_BUILD,CAPTUREIQ_BUILD_ATTEMPT,
@@ -417,11 +534,23 @@ class ShortsDock final : public QWidget {
         return name;
     }
     void updateTools(){
-        if(settingsButton_)settingsButton_->setEnabled(ready_);
+        if(settingsButton_)settingsButton_->setEnabled(ready_&&frontendReady_);
+        if(manualRow_){
+            const bool showRecording=active_==Shorts&&clipcore::manual_controls(recordMode_);
+            const bool showReplay=active_==Shorts&&clipcore::manual_controls(replayMode_);
+            manualRow_->setVisible(showRecording||showReplay);
+            recordManual_->setVisible(showRecording);replayManual_->setVisible(showReplay);
+            saveManualReplay_->setVisible(showReplay&&outputs_.replaying());
+            recordManual_->setText(outputs_.recording()?tr("Aufnahme stoppen"):tr("Aufnahme starten"));
+            replayManual_->setText(outputs_.replaying()?tr("Replay stoppen"):tr("Replay starten"));
+            recordManual_->setEnabled(ready_&&frontendReady_&&!outputs_.recordingStopping());
+            replayManual_->setEnabled(ready_&&frontendReady_&&!outputs_.replayStopping());
+            saveManualReplay_->setEnabled(ready_&&frontendReady_&&outputs_.replaying()&&!outputs_.replayStopping());
+        }
         if(cameraButton_){
             const QSignalBlocker blocker(cameraButton_);
             cameraButton_->setChecked(camera_.active());
-            cameraButton_->setEnabled(ready_&&!camera_.stopping());
+            cameraButton_->setEnabled(ready_&&frontendReady_&&!camera_.stopping());
             cameraButton_->setToolTip(camera_.active()?tr("Virtuelle Kamera (Live) stoppen"):tr("Virtuelle Kamera (Live) starten"));
         }
         if(add_)add_->setEnabled(ready_&&std::any_of(selection().inputs().begin(),selection().inputs().end(),
@@ -534,7 +663,7 @@ class ShortsDock final : public QWidget {
     }
     void updateStatus(){
         if(!status_)return;
-        status_->setText(tr("Live · Kamera: %1\nShorts · %2").arg(camera_.status(),outputs_.status()));
+        status_->setText(tr("Live · Kamera: %1\nShorts · %2").arg(camera_.status(),outputs_.status(recordMode_==clipcore::OutputMode::Disabled,replayMode_==clipcore::OutputMode::Disabled)));
         updateTools();
     }
     void editTransform(const QString& uuid){
@@ -651,13 +780,13 @@ public:
         tabs_->setCurrentIndex(Shorts);
         layout->addWidget(tabs_);
         auto* header=new QHBoxLayout;
-        format_=new QLabel(tr("9:16 · 1080 × 1920"),this);
-        format_->setWordWrap(true);
-        format_->setToolTip(tr("CaptureIQ %1 (Build %2.%3)").arg(QStringLiteral(CAPTUREIQ_VERSION)).arg(CAPTUREIQ_BUILD).arg(CAPTUREIQ_BUILD_ATTEMPT));
-        header->addWidget(format_);
-        header->addStretch();
-        preview_=new QPushButton(tr("Vorschau starten"),this);
-        preview_->setCheckable(true);
+        format_=new CompactFormatLabel(this);
+        format_->setCompactText(tr("1080 × 1920"),tr("9:16 · CaptureIQ %1").arg(QStringLiteral(CAPTUREIQ_VERSION)));
+        header->addWidget(format_,1);
+        preview_=new QToolButton(this);
+        preview_->setCheckable(true);preview_->setAutoRaise(true);
+        preview_->setIconSize(QSize(16,16));preview_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        updatePreviewButton(false);
         header->addWidget(preview_);
         layout->addLayout(header);
         updateLink_=new QLabel(this);
@@ -668,10 +797,7 @@ public:
         updateLink_->setWordWrap(true);
         updateLink_->hide();
         layout->addWidget(updateLink_);
-        connect(updateLink_,&QLabel::linkActivated,this,[this](const QString&){
-            if(updateTag_.isEmpty())return;
-            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kreizi94/CaptureIQ/releases/download/%1/CaptureIQ-Shorts-macOS-arm64.pkg").arg(updateTag_)));
-        });
+        connect(updateLink_,&QLabel::linkActivated,this,[this](const QString&){openUpdateInstaller();});
         updateResultTimer_=new QTimer(this);
         updateResultTimer_->setInterval(100);
         connect(updateResultTimer_,&QTimer::timeout,this,[this]{pollUpdateResult();});
@@ -789,13 +915,48 @@ public:
         sourceTools->addWidget(settingsButton_);
         connect(settingsButton_,&QToolButton::clicked,this,[this]{showSettings();});
         layout->addWidget(sourceTools);
+        manualRow_=new QWidget(this);
+        auto* manualLayout=new QHBoxLayout(manualRow_);manualLayout->setContentsMargins(0,0,0,0);manualLayout->setSpacing(4);
+        auto manualButton=[&](const QString& text){
+            auto* button=new QToolButton(manualRow_);button->setText(text);
+            button->setToolButtonStyle(Qt::ToolButtonTextOnly);button->setAutoRaise(true);
+            manualLayout->addWidget(button);return button;
+        };
+        recordManual_=manualButton(tr("Aufnahme starten"));
+        replayManual_=manualButton(tr("Replay starten"));
+        saveManualReplay_=manualButton(tr("Replay speichern"));
+        manualLayout->addStretch();
+        layout->addWidget(manualRow_);manualRow_->hide();
+        connect(recordManual_,&QToolButton::clicked,this,[this]{
+            if(!ready_||!frontendReady_||!clipcore::manual_controls(recordMode_))return;
+            if(outputs_.recording())outputs_.stopRecording();
+            else{
+                applyResolutionFor(Shorts);
+                if(!outputs_.startManualRecording(canvases_[Shorts]->snapshot(),requestedRate(Shorts)))
+                    QMessageBox::warning(this,tr("Manuelle Aufnahme"),outputs_.recordingError());
+            }
+            syncOutputs();if(outputs_.busy()||camera_.busy())outputTimer_->start();
+        });
+        connect(replayManual_,&QToolButton::clicked,this,[this]{
+            if(!ready_||!frontendReady_||!clipcore::manual_controls(replayMode_))return;
+            if(outputs_.replaying())outputs_.stopReplay();
+            else{
+                applyResolutionFor(Shorts);
+                if(!outputs_.startManualReplay(canvases_[Shorts]->snapshot(),requestedRate(Shorts)))
+                    QMessageBox::warning(this,tr("Manueller Replay-Puffer"),outputs_.replayError());
+            }
+            syncOutputs();if(outputs_.busy()||camera_.busy())outputTimer_->start();
+        });
+        connect(saveManualReplay_,&QToolButton::clicked,this,[this]{
+            if(frontendReady_&&clipcore::manual_controls(replayMode_))outputs_.saveReplay();
+            updateStatus();
+        });
         connect(add_,&QToolButton::clicked,this,[this]{showAddPopup();});
         connect(tabs_,&QTabBar::currentChanged,this,[this](int mode){switchLayout(mode);});
         status_=new QLabel(tr("Aufnahme: Inaktiv · Replay: Inaktiv"),this);
-        status_->setWordWrap(true);status_->setToolTip(tr("Aufnahme und Replay folgen OBS automatisch. Audio stammt aus den globalen OBS-Aufnahmespuren. Dateien: Unterordner CaptureIQ Shorts."));layout->addWidget(status_);
-        connect(preview_,&QPushButton::toggled,this,[this](bool on){
-            syncPreview();
-            preview_->setText(on?tr("Vorschau pausieren"):tr("Vorschau starten"));
+        status_->setWordWrap(true);status_->setToolTip(tr("Aufnahme und Replay können automatisch, manuell oder deaktiviert sein. Audio stammt aus den OBS-Aufnahmespuren."));layout->addWidget(status_);
+        connect(preview_,&QToolButton::toggled,this,[this](bool on){
+            updatePreviewButton(on);syncPreview();
         });
         timer_=new QTimer(this);timer_->setInterval(1500);
         connect(timer_,&QTimer::timeout,this,[this]{refresh();});
@@ -867,6 +1028,8 @@ public:
     }
     void saveLayout(obs_data_t* data){
         if(!ready_&&!pending_)return;
+        obs_data_set_int(data,"captureiq_record_mode",int(recordMode_));
+        obs_data_set_int(data,"captureiq_replay_mode",int(replayMode_));
         for(int mode=0;mode<2;++mode){
             const auto json=ready_?serialize(mode):savedJson_[mode];
             obs_data_set_string(data,layoutKeys[mode],json.toUtf8().constData());
@@ -887,6 +1050,8 @@ public:
     void queueLayout(obs_data_t* data){
         ++collectionRevision_;
         ready_=false;pending_=true;
+        recordMode_=clipcore::output_mode(int(obs_data_get_int(data,"captureiq_record_mode")));
+        replayMode_=clipcore::output_mode(int(obs_data_get_int(data,"captureiq_replay_mode")));
         for(int mode=0;mode<2;++mode){
             savedJson_[mode]=QString::fromUtf8(obs_data_get_string(data,layoutKeys[mode]));
             const auto resolution=obs_data_get_int(data,resolutionKeys[mode]);
@@ -930,7 +1095,7 @@ public:
     }
     void resetCollection(){
         ready_=false;pending_=false;savedJson_={};clearLayout();
-        resolutionModes_={Recording,Recording};manualWidths_={1080,1080};customFps_={};applyResolution();
+        resolutionModes_={Recording,Recording};manualWidths_={1080,1080};customFps_={};recordMode_=replayMode_=clipcore::OutputMode::Automatic;applyResolution();
     }
     void bindDockVisibility() {
         // QDockWidget::visibilityChanged also fires when a tabified dock is
@@ -948,10 +1113,15 @@ public:
         }
         syncPreview();
     }
+    void frontendFinishedLoading(){
+        frontendLoaded_=true;frontendReady_=true;
+        if(ready_)syncExistingOutputs();else finishCollection();
+        updateTools();
+    }
     void syncExistingOutputs(){
-        if(!ready_)return;
-        if(obs_frontend_recording_active()&&!outputs_.recording())outputEvent(OBS_FRONTEND_EVENT_RECORDING_STARTED);
-        if(obs_frontend_replay_buffer_active()&&!outputs_.replaying())outputEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
+        if(!ready_||!frontendReady_)return;
+        if(clipcore::follows_obs(recordMode_)&&obs_frontend_recording_active()&&!outputs_.recording())outputEvent(OBS_FRONTEND_EVENT_RECORDING_STARTED);
+        if(clipcore::follows_obs(replayMode_)&&obs_frontend_replay_buffer_active()&&!outputs_.replaying())outputEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
     }
     void syncOutputs(){
         camera_.tick(canvases_[Live]->snapshot());
@@ -962,18 +1132,19 @@ public:
     void outputEvent(obs_frontend_event event){
         switch(event){
         case OBS_FRONTEND_EVENT_RECORDING_STARTED:
-            if(ready_&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvases_[Shorts]->snapshot(),requestedRate(Shorts));}
+            if(ready_&&frontendReady_&&clipcore::follows_obs(recordMode_)&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvases_[Shorts]->snapshot(),requestedRate(Shorts));}
             break;
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
-            if(ready_&&!outputs_.replaying()){applyResolution();outputs_.startReplay(canvases_[Shorts]->snapshot(),requestedRate(Shorts));}
+            if(ready_&&frontendReady_&&clipcore::follows_obs(replayMode_)&&!outputs_.replaying()){applyResolution();outputs_.startReplay(canvases_[Shorts]->snapshot(),requestedRate(Shorts));}
             break;
         case OBS_FRONTEND_EVENT_RECORDING_STOPPING:
-        case OBS_FRONTEND_EVENT_RECORDING_STOPPED: outputs_.stopRecording();break;
+        case OBS_FRONTEND_EVENT_RECORDING_STOPPED: if(clipcore::follows_obs(recordMode_))outputs_.stopRecording();break;
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING:
-        case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: outputs_.stopReplay();break;
-        case OBS_FRONTEND_EVENT_RECORDING_PAUSED: outputs_.pauseRecording(true);break;
-        case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: outputs_.pauseRecording(false);break;
-        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: ++collectionRevision_;camera_.shutdown();outputs_.shutdown();break;
+        case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: if(clipcore::follows_obs(replayMode_))outputs_.stopReplay();break;
+        case OBS_FRONTEND_EVENT_RECORDING_PAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(true);break;
+        case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(false);break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: ++collectionRevision_;frontendReady_=false;camera_.shutdown();outputs_.shutdown();break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGED: frontendReady_=frontendLoaded_;syncExistingOutputs();break;
         default:return;
         }
         syncOutputs();
@@ -1005,7 +1176,8 @@ void frontendEvent(enum obs_frontend_event event,void*) {
     if(event==OBS_FRONTEND_EVENT_EXIT) removeDock();
     else if(event==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING && dock)dock->pauseForCollection();
     else if(event==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP && dock)dock->resetCollection();
-    else if((event==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED||event==OBS_FRONTEND_EVENT_FINISHED_LOADING)&&dock)dock->finishCollection();
+    else if(event==OBS_FRONTEND_EVENT_FINISHED_LOADING&&dock)dock->frontendFinishedLoading();
+    else if(event==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED&&dock)dock->finishCollection();
     else if(dock)dock->outputEvent(event);
 }
 void collectionSave(obs_data_t* data,bool saving,void*){

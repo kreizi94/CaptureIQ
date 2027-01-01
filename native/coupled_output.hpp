@@ -1,6 +1,7 @@
 #pragma once
 #include "video_canvas.hpp"
 #include "../src/frame_rate.hpp"
+#include "manual_profile.hpp"
 #include <obs-frontend-api.h>
 #include <QDir>
 #include <QFileInfo>
@@ -52,6 +53,7 @@ class CoupledOutput {
         obs_output_t* global{};
         bool stopping{};
         uint32_t frameRateDivisor{1};
+        QString manualVideoKey;
         QString error;
         std::atomic_int stopCode{0};
         std::atomic_bool stopped{false};
@@ -73,7 +75,7 @@ class CoupledOutput {
                 obs_output_release(global);
             }
             savingConnected=false;saveRequested=false;
-            output=nullptr;global=nullptr;stopping=false;stopped=false;stopCode=0;frameRateDivisor=1;
+            output=nullptr;global=nullptr;stopping=false;stopped=false;stopCode=0;frameRateDivisor=1;manualVideoKey.clear();
         }
     };
     Slot recording_,replay_;
@@ -222,6 +224,60 @@ class CoupledOutput {
         blog(LOG_INFO,"[CaptureIQ Shorts] %s started",name);
         return true;
     }
+    bool startManual(Slot& slot,bool replay,VideoCanvas::Snapshot snapshot,clipcore::FrameRate requested){
+        poll(slot);
+        if(slot.output){slot.error="Vorherige Ausgabe wird noch beendet";return false;}
+        slot.error.clear();
+        // This path is intentionally independent from the horizontal OBS
+        // output handler, so global recording/replay need not be active.
+        ManualProfile profile;
+        if(!profile.read(replay))return fail(slot,profile.error);
+        if(!ensureCanvas(std::move(snapshot)))return fail(slot,"Keine aktive Videoquelle oder Hochformat-Leinwand nicht verfügbar");
+        const auto* videoInfo=video_output_get_info(obs_canvas_get_video(canvas_));
+        if(!videoInfo)return fail(slot,"OBS-Bildrate nicht verfügbar");
+        const clipcore::FrameRate globalRate{videoInfo->fps_num,videoInfo->fps_den};
+        const uint32_t divisor=requested.valid()?clipcore::frame_divisor(globalRate,requested):1;
+        if(!divisor)return fail(slot,"Gewählte FPS passen nicht zum globalen OBS-Bildtakt.");
+        if(!configurePath(profile.output.get(),replay))return fail(slot,"Aufnahmeverzeichnis nicht verfügbar");
+        const auto* name=replay?"CaptureIQ Shorts Manual Replay":"CaptureIQ Shorts Manual Recording";
+        slot.output=obs_output_create(profile.outputId.toUtf8().constData(),name,profile.output.get(),nullptr);
+        if(!slot.output)return fail(slot,"Manuelle CaptureIQ-Ausgabe konnte nicht erstellt werden");
+        signal_handler_connect(obs_output_get_signal_handler(slot.output),"stop",Slot::onStop,&slot);
+        // Share the private video encoder across manual recording and replay
+        // only if the profile settings and exact frame divisor agree.
+        auto& other=replay?recording_:replay_;
+        const QString key=profile.videoId+"|"+QString::number(divisor)+"|"+str(obs_data_get_json(profile.video.get()));
+        const bool sameVideo=other.output&&!other.stopping&&!other.stopped.load()&&
+            !obs_output_paused(other.output)&&other.manualVideoKey==key;
+        auto* video=sameVideo?obs_encoder_get_ref(obs_output_get_video_encoder(other.output)):
+            obs_video_encoder_create(profile.videoId.toUtf8().constData(),(QString(name)+" Video").toUtf8().constData(),profile.video.get(),nullptr);
+        if(!video)return fail(slot,"Manueller Videoencoder nicht verfügbar");
+        if(!sameVideo){
+            if(!obs_encoder_set_frame_rate_divisor(video,divisor)){
+                obs_encoder_release(video);return fail(slot,"Manuelle Bildrate konnte nicht eingestellt werden");
+            }
+            obs_encoder_set_video(video,obs_canvas_get_video(canvas_));
+        }
+        obs_output_set_video_encoder(slot.output,video);obs_encoder_release(video);
+        size_t trackIndex=0;
+        for(const auto& track:profile.tracks){
+            auto* settings=obs_data_create();
+            obs_data_set_int(settings,"bitrate",track.bitrate);
+            auto* audio=obs_audio_encoder_create(profile.audioId.toUtf8().constData(),
+                (QString(name)+" "+track.name).toUtf8().constData(),settings,track.mix,nullptr);
+            obs_data_release(settings);
+            if(!audio)return fail(slot,"Manueller Audioencoder für "+track.name+" nicht verfügbar");
+            obs_encoder_set_audio(audio,obs_get_audio());
+            obs_output_set_audio_encoder(slot.output,audio,trackIndex++);obs_encoder_release(audio);
+        }
+        if(!obs_output_start(slot.output)){
+            const auto error=str(obs_output_get_last_error(slot.output));
+            return fail(slot,error.isEmpty()?QString("Manuelle Ausgabe konnte nicht starten"):error);
+        }
+        slot.manualVideoKey=key;slot.frameRateDivisor=divisor;
+        blog(LOG_INFO,"[CaptureIQ Shorts] %s started",name);
+        return true;
+    }
     static void stop(Slot& slot){
         if(slot.output&&!slot.stopping){slot.stopping=true;obs_output_stop(slot.output);}
     }
@@ -245,6 +301,12 @@ public:
     ~CoupledOutput(){shutdown();}
     void startRecording(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){start(recording_,false,std::move(s),fps);}
     void startReplay(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){start(replay_,true,std::move(s),fps);}
+    bool startManualRecording(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){return startManual(recording_,false,std::move(s),fps);}
+    bool startManualReplay(VideoCanvas::Snapshot s,clipcore::FrameRate fps={}){return startManual(replay_,true,std::move(s),fps);}
+    bool recordingStopping()const{return recording_.stopping;}
+    bool replayStopping()const{return replay_.stopping;}
+    QString recordingError()const{return recording_.error;}
+    QString replayError()const{return replay_.error;}
     void stopRecording(){stop(recording_);}
     void stopReplay(){stop(replay_);}
     void pauseRecording(bool pause){
@@ -276,14 +338,14 @@ public:
     bool busy() const{return recording_.output||replay_.output;}
     bool recording() const{return recording_.output!=nullptr;}
     bool replaying() const{return replay_.output!=nullptr;}
-    QString status() const {
+    QString status(bool recordingDisabled=false,bool replayDisabled=false) const {
         auto label=[](const Slot& s)->QString{
             if(!s.error.isEmpty())return "Fehler: "+s.error;
             if(s.stopping)return "Wird beendet";
             if(s.output&&obs_output_paused(s.output))return "Pausiert";
             return s.output?"Aktiv":"Inaktiv";
         };
-        return "Aufnahme: "+label(recording_)+" · Replay: "+label(replay_);
+        return "Aufnahme: "+(recordingDisabled?QString("Deaktiviert"):label(recording_))+" · Replay: "+(replayDisabled?QString("Deaktiviert"):label(replay_));
     }
     void shutdown(){shutdownSlot(recording_);shutdownSlot(replay_);clearCanvas();}
 };
