@@ -43,6 +43,7 @@
 #include <QIcon>
 #include <QPixmap>
 #include <QPainter>
+#include <QPainterPath>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QSpinBox>
@@ -57,6 +58,11 @@
 #include <QScrollArea>
 #include <util/bmem.h>
 #include "export_settings.hpp"
+#include "highlight_worker.hpp"
+#include "reel_exporter.hpp"
+#include "gameplay_sampler.hpp"
+#include "game_settings.hpp"
+#include <QStringList>
 #ifndef CAPTUREIQ_BUILD
 #define CAPTUREIQ_BUILD 0
 #endif
@@ -64,7 +70,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.12.2-dev"
+#define CAPTUREIQ_VERSION "0.13.6-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
@@ -139,6 +145,17 @@ class ShortsDock final : public QWidget {
     int active_=Shorts;
     QString exportConfigPath_;
     captureiq::ExportSettings exportSettings_;
+    void openContentDirectory(const QString& path,bool createDefault=false){
+        if(path.isEmpty()||!QDir::isAbsolutePath(path)){
+            QMessageBox::information(this,tr("Content-Ordner"),tr("Es ist noch kein gültiger Ordner eingestellt."));return;
+        }
+        if(createDefault&&!QFileInfo(path).isDir()&&path==captureiq::defaultExportDirectory())QDir().mkpath(path);
+        if(!QFileInfo(path).isDir()){
+            QMessageBox::warning(this,tr("Content-Ordner"),tr("Ordner nicht verfügbar:\n%1").arg(path));return;
+        }
+        if(!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+            QMessageBox::warning(this,tr("Content-Ordner"),tr("Ordner konnte nicht geöffnet werden:\n%1").arg(path));
+    }
     void loadExportSettings(){
         char* path=obs_module_config_path("export-settings.json");
         if(!path)return;
@@ -156,6 +173,181 @@ class ShortsDock final : public QWidget {
     captureiq::CoupledOutput outputs_;
     captureiq::LiveCamera camera_;
     QTimer* outputTimer_{};
+    QTimer* analysisTimer_{};
+    QLabel* analysisStatus_{};
+    captureiq::HighlightWorker analysis_;
+    captureiq::ReelExporter reelExporter_;
+    QLabel* reelStatus_{};
+    QTimer* reelTimer_{};
+    std::vector<uint64_t> reelMarkers_;
+    uint64_t reelWatermark_{};
+    std::optional<captureiq::ReelExporter::Job> pendingReel_;
+    void collectReelMarkers(){
+        auto marks=analysis_.takeMarkers();
+        for(auto mark:marks)if(mark>reelWatermark_)reelMarkers_.push_back(mark);
+        if(reelMarkers_.size()>2048)reelMarkers_.erase(reelMarkers_.begin(),reelMarkers_.end()-2048);
+    }
+    void reelMessage(const QString& text){if(reelStatus_){reelStatus_->setText(text);reelStatus_->show();}}
+    void requestReplaySave(bool automatic=false){
+        if(!exportSettings_.autoReels||!exportSettings_.video||!analysisRunning_){if(!automatic)outputs_.saveReplay();return;}
+        collectReelMarkers();
+        if(pendingReel_||outputs_.replayWriting()||outputs_.replayStopping())return;
+        auto marks=automatic?clipcore::matureMarkers(reelMarkers_,outputs_.replayClock()):reelMarkers_;
+        if(automatic&&marks.empty())return;
+        if(reelMarkers_.empty()){reelMessage(tr("Keine neuen Highlight-Kandidaten · kein zusätzliches Replay gespeichert"));return;}
+        if(!reelExporter_.available()||!reelExporter_.canQueue()){
+            reelMessage(tr("Export nicht bereit (FFmpeg oder Warteschlange) · keine zusätzliche Datei"));return;
+        }
+        if(!QFileInfo(exportSettings_.directory).isDir()){
+            reelMessage(tr("Exportordner nicht verfügbar · bitte Einstellungen prüfen"));return;
+        }
+        captureiq::ReelExporter::Job job;
+        job.folder=exportSettings_.directory;job.marks=std::move(marks);
+        // XML is not yet implemented: keep the original whenever it is selected.
+        job.keepRaw=exportSettings_.keepRaw||exportSettings_.xml;
+        if(outputs_.saveReplay()){pendingReel_=std::move(job);reelMessage(tr("Highlight-Replay wird gespeichert"));}
+    }
+    void collectSavedReels(){
+        for(auto& saved:outputs_.takeSavedReplays()){
+            if(!pendingReel_)continue;
+            auto job=std::move(*pendingReel_);pendingReel_.reset();
+            job.raw=saved.path;job.endNs=saved.videoEndNs;
+            if(!job.endNs){reelMessage(tr("Replay-Zeitstempel fehlt · Rohdatei behalten"));continue;}
+            job.marks.erase(std::remove_if(job.marks.begin(),job.marks.end(),[&](uint64_t t){return t>job.endNs;}),job.marks.end());
+            if(job.marks.empty()){reelMessage(tr("Keine passenden Zeitmarken · Rohdatei behalten"));continue;}
+            const auto reserved=*std::max_element(job.marks.begin(),job.marks.end());
+            if(!reelExporter_.enqueue(std::move(job))){reelMessage(tr("Exportwarteschlange voll · Rohdatei behalten"));continue;}
+            reelWatermark_=std::max(reelWatermark_,reserved);
+            reelMarkers_.erase(std::remove_if(reelMarkers_.begin(),reelMarkers_.end(),[&](uint64_t t){return t<=reelWatermark_;}),reelMarkers_.end());
+            reelMessage(tr("Reel-Export vorgemerkt · wartet bis OBS-Ausgaben beendet sind"));
+        }
+        if(pendingReel_&&!outputs_.replaying()){pendingReel_.reset();reelMessage(tr("Replay beendet · Rohdatei bleibt erhalten"));}
+    }
+    void pumpReels(){
+        if(!reelExporter_.busy())return;
+        const bool allowed=frontendReady_&&!obs_frontend_streaming_active()&&!obs_frontend_recording_active()&&!obs_frontend_replay_buffer_active()&&!obs_frontend_virtualcam_active()&&!outputs_.busy()&&!camera_.busy();
+        const auto before=reelExporter_.status();reelExporter_.pump(allowed);
+        if(reelExporter_.busy()||before!=reelExporter_.status())reelMessage(reelExporter_.status());
+    }
+
+    captureiq::GameplaySampler gameplaySampler_;
+    QString analysisSource_,analysisNames_,gameSettingsPath_;
+    captureiq::GameSettings gameSettings_;
+    clipcore::GameProfile analysisProfile_=clipcore::GameProfile::CodMultiplayer;
+    clipcore::GameProfileGate profileGate_;
+    uint64_t profileSamples_{};
+    std::chrono::steady_clock::time_point nextProfileProbe_{};
+    QString profileLabel()const{
+        switch(analysisProfile_){
+            case clipcore::GameProfile::CodMultiplayer:return tr("CoD Multiplayer");
+            case clipcore::GameProfile::CodWarzone:return tr("CoD Warzone");
+            case clipcore::GameProfile::Battlefield:return tr("Battlefield · Profil in Vorbereitung");
+            default:return tr("Spiel wird gesucht");
+        }
+    }
+    void applyGameProfile(clipcore::GameProfile profile){
+        analysisProfile_=profile;analysisNames_=gameSettings_.names(profile);
+        analysisRegion_=profile==clipcore::GameProfile::CodMultiplayer?clipcore::AnalysisRegion::MultiplayerFeed:clipcore::AnalysisRegion::Center;
+        if(!clipcore::supported(profile))analysisRegion_=clipcore::AnalysisRegion::Full;
+    }
+    clipcore::AnalysisRegion analysisRegion_=clipcore::AnalysisRegion::MultiplayerFeed;
+    int analysisFps_=1;
+    uint64_t analysisSerial_{},analysisFirstTime_{},analysisMarkers_{},analysisFeedMarkers_{};
+    bool analysisRunning_{};
+    void stopAnalysis(){
+        if(analysisTimer_)analysisTimer_->stop();
+        collectReelMarkers();analysisRunning_=false;gameplaySampler_.stop();analysis_.stop();collectReelMarkers();
+        if(analysisStatus_)analysisStatus_->hide();
+    }
+    bool startAnalysis(){
+#ifndef __APPLE__
+        return false;
+#else
+        if(analysisRunning_)return true;
+        std::vector<std::string> names;
+        if(!analysisSource_.isEmpty()&&(analysisRegion_==clipcore::AnalysisRegion::Left||analysisRegion_==clipcore::AnalysisRegion::Right||analysisRegion_==clipcore::AnalysisRegion::MultiplayerFeed)){
+            for(const auto& name:analysisNames_.split(',',Qt::SkipEmptyParts)){
+                if(names.size()>=8)break;
+                names.push_back(name.trimmed().toStdString());
+            }
+        }
+        const bool cod=clipcore::supported(analysisProfile_);
+        if(!analysis_.start(std::move(names),cod&&analysisProfile_==clipcore::GameProfile::CodWarzone,cod&&analysisProfile_==clipcore::GameProfile::CodMultiplayer))return false;
+        profileSamples_=0;nextProfileProbe_={};
+        if(!analysisSource_.isEmpty()&&!gameplaySampler_.start(analysisSource_,analysisRegion_,analysisFps_)){
+            analysis_.stop();return false;
+        }
+        analysisSerial_=analysisFirstTime_=analysisMarkers_=analysisFeedMarkers_=0;
+        analysisRunning_=true;analysisStatus_->show();
+        analysisTimer_->setInterval(analysisSource_.isEmpty()?500:250);
+        analysisTimer_->start();
+        blog(LOG_INFO,"[CaptureIQ KI-Test] started: %s, region %d, %d fps",analysisSource_.isEmpty()?"preview":"gameplay",int(analysisRegion_),analysisSource_.isEmpty()?2:analysisFps_);
+        return true;
+#endif
+    }
+    void pollAnalysis(){
+        if(!analysisRunning_)return;
+        collectReelMarkers();
+        const auto stats=analysis_.stats();
+        if(gameSettings_.automatic&&stats.profileSamples!=profileSamples_){
+            profileSamples_=stats.profileSamples;
+            const auto next=profileGate_.observe(stats.observedProfile);
+            if(stats.observedProfile!=clipcore::GameProfile::Unknown&&stats.observedProfile!=analysisProfile_)nextProfileProbe_=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            if(next!=analysisProfile_){
+                stopAnalysis();applyGameProfile(next);
+                if(!startAnalysis()){analysisStatus_->setText(tr("Spielprofil konnte nicht aktiviert werden."));analysisStatus_->show();}
+                return;
+            }
+        }
+        const bool gameplay=!analysisSource_.isEmpty();
+        if(gameplay&&gameplaySampler_.errors()>=3){
+            blog(LOG_WARNING,"[CaptureIQ KI-Test] stopped after repeated source sampling errors");
+            stopAnalysis();analysisStatus_->setText(tr("KI-Test gestoppt: Gameplay-Bild konnte nicht gelesen werden."));analysisStatus_->show();
+            return;
+        }
+        if(stats.consecutiveErrors>=3){
+            blog(LOG_WARNING,"[CaptureIQ KI-Test] stopped after repeated Vision errors: %s",stats.lastError.c_str());
+            stopAnalysis();
+            analysisStatus_->setText(tr("KI-Test gestoppt: lokale Texterkennung fehlgeschlagen. Details im OBS-Log."));
+            analysisStatus_->show();
+            return;
+        }
+        if(stats.markers!=analysisMarkers_){
+            analysisMarkers_=stats.markers;
+            const auto time=stats.lastTimestamp;
+            const auto seconds=time>=analysisFirstTime_?double(time-analysisFirstTime_)/1e9:0.0;
+            blog(LOG_INFO,"[CaptureIQ KI-Test] %s at %.2f s (OBS frame time %llu ns)",
+                stats.lastKind==clipcore::HighlightKind::TeamWipe?"Team-Wipe-Kandidat":"Eliminierungs-Kandidat",
+                seconds,static_cast<unsigned long long>(time));
+        }
+        if(stats.feedMarkers!=analysisFeedMarkers_){
+            const auto count=stats.feedMarkers-analysisFeedMarkers_;analysisFeedMarkers_=stats.feedMarkers;
+            blog(LOG_INFO,"[CaptureIQ KI-Test] %llu new player-name feed candidates (OBS frame time %llu ns)",
+                static_cast<unsigned long long>(count),static_cast<unsigned long long>(stats.lastFeedTimestamp));
+        }
+        const bool available=ready_&&frontendReady_&&(gameplay?gameplaySampler_.active():
+            (active_==Shorts&&dockTabActive_&&isVisible()&&preview_->isChecked()));
+        if(gameplay&&!available){QImage stale;uint64_t time=0;gameplaySampler_.take(stale,time);}
+        if(available){
+            QImage image;uint64_t time=0;
+            bool probe=false;
+            const bool sampled=gameplay?gameplaySampler_.take(image,time,&probe):canvases_[Shorts]->tryAnalysisSample(analysisSerial_,image,time);
+            if(sampled){
+                if(!analysisFirstTime_)analysisFirstTime_=time;
+                analysis_.submit(std::move(image),time,probe);
+            }
+            if(gameplay&&analysis_.readyForSample()){
+                const auto now=std::chrono::steady_clock::now();
+                const bool identify=gameSettings_.automatic&&now>=nextProfileProbe_;
+                if(identify){if(gameplaySampler_.request(true))nextProfileProbe_=now+std::chrono::seconds(clipcore::supported(analysisProfile_)?15:3);}
+                else if(clipcore::supported(analysisProfile_))gameplaySampler_.request();
+            }
+        }
+        analysisStatus_->setText(tr("%8 · %1 · HUD %2 · Feed %3 · %4 Bilder · %5 ms · %6 übersprungen · %7 Fehler")
+            .arg(available?(gameplay?tr("Gameplay"):tr("Shorts")):(gameplay?tr("Warte auf aktive Quelle"):tr("Warte auf Shorts-Vorschau")))
+            .arg(qulonglong(stats.markers)).arg(qulonglong(stats.feedMarkers)).arg(qulonglong(stats.samples))
+            .arg(stats.lastMs,0,'f',0).arg(qulonglong(stats.skipped)).arg(qulonglong(stats.errors+(gameplay?gameplaySampler_.errors():0))).arg(profileLabel()));
+    }
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
     QToolButton* preview_;
@@ -407,6 +599,12 @@ class ShortsDock final : public QWidget {
         exportXml->setChecked(exportSettings_.xml);
         formatLayout->addWidget(exportVideo);
         formatLayout->addWidget(exportXml);
+        auto* autoReels=new QCheckBox(tr("Highlights automatisch sichern und Reels erstellen (Test)"),formatGroup);
+        auto* keepRaw=new QCheckBox(tr("CaptureIQ-Rohdatei behalten"),formatGroup);
+        autoReels->setChecked(exportSettings_.autoReels);autoReels->setEnabled(!outputs_.replaying());keepRaw->setChecked(exportSettings_.keepRaw);
+        formatLayout->addWidget(autoReels);formatLayout->addWidget(keepRaw);
+        auto* testHint=new QLabel(tr("Highlights werden automatisch aus einem privaten 90-Sekunden-Puffer gesichert. Der normale OBS-Puffer bleibt unverändert. Export erst nach Ende der OBS-Ausgaben. XML wird noch nicht erzeugt; bei gewähltem XML bleibt die Rohdatei erhalten. Ohne neue Kandidaten wird kein zusätzliches Shorts-Replay gespeichert."),formatGroup);
+        testHint->setWordWrap(true);formatLayout->addWidget(testHint);
         exportLayout->addWidget(formatGroup);
 
         auto* xmlGroup=new QGroupBox(tr("XML-Timeline"),exportPage);
@@ -449,6 +647,52 @@ class ShortsDock final : public QWidget {
         exportHint->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
         exportLayout->addWidget(exportHint);exportLayout->addStretch();
         auto* exportTab=addPage(exportPage,tr("Export"));
+        auto* analysisPage=new QWidget(pages);
+        auto* aiLayout=new QVBoxLayout(analysisPage);
+        auto* aiToggle=new QCheckBox(tr("Echtzeit-Highlight-Test aktivieren"),analysisPage);
+        aiToggle->setChecked(analysisRunning_);
+#ifndef __APPLE__
+        aiToggle->setEnabled(false);
+#endif
+        aiLayout->addWidget(aiToggle);
+        auto* aiForm=new QFormLayout;
+        aiForm->setRowWrapPolicy(QFormLayout::WrapLongRows);aiForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        auto* aiSource=new QComboBox(analysisPage);
+        aiSource->addItem(tr("Shorts-Vorschau (Vergleich)"),QString());
+        std::vector<clipcore::Input> availableSources;
+        obs_enum_sources(collect,&availableSources);
+        std::sort(availableSources.begin(),availableSources.end(),[](const auto& a,const auto& b){return a.name<b.name;});
+        for(const auto& source:availableSources){
+            if(!source.video||source.uuid.empty()||source.kind=="group"||source.kind=="scene")continue;
+            aiSource->addItem(QString::fromStdString(source.name),QString::fromStdString(source.uuid));
+        }
+        if(const auto i=aiSource->findData(analysisSource_);i>=0)aiSource->setCurrentIndex(i);
+        aiForm->addRow(tr("Bildquelle"),aiSource);
+        auto* autoGame=new QCheckBox(tr("Spiel automatisch erkennen (Test)"),analysisPage);
+        autoGame->setChecked(gameSettings_.automatic);aiForm->addRow(autoGame);
+        auto* gameBox=new QComboBox(analysisPage);
+        gameBox->addItem(tr("CoD Multiplayer"),int(clipcore::GameProfile::CodMultiplayer));
+        gameBox->addItem(tr("CoD Warzone"),int(clipcore::GameProfile::CodWarzone));
+        gameBox->addItem(tr("Battlefield (in Vorbereitung)"),int(clipcore::GameProfile::Battlefield));
+        gameBox->setCurrentIndex(gameBox->findData(int(gameSettings_.manual)));
+        aiForm->addRow(tr("Spielprofil / Name"),gameBox);
+        auto* aiNames=new QLineEdit(gameSettings_.names(gameSettings_.manual),analysisPage);
+        aiNames->setPlaceholderText(tr("Spielername(n), durch Komma getrennt"));aiNames->setMaxLength(200);aiNames->setMinimumWidth(140);aiNames->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+        aiForm->addRow(tr("Spielername(n)"),aiNames);
+        captureiq::GameSettings editedGames=gameSettings_;
+        auto editProfile=gameSettings_.manual;
+        auto storeName=[&]{if(editProfile==clipcore::GameProfile::Battlefield)editedGames.battlefieldName=aiNames->text().trimmed();else editedGames.codName=aiNames->text().trimmed();};
+        connect(gameBox,qOverload<int>(&QComboBox::currentIndexChanged),analysisPage,[&](int){
+            storeName();editProfile=clipcore::GameProfile(gameBox->currentData().toInt());aiNames->setText(editedGames.names(editProfile));
+        });
+        auto* aiRate=new QComboBox(analysisPage);
+        aiRate->addItem(tr("1 Bild/s (sparsam)"),1);aiRate->addItem(tr("2 Bilder/s"),2);
+        aiRate->setCurrentIndex(aiRate->findData(analysisFps_));aiForm->addRow(tr("Bilderkennung"),aiRate);
+        aiLayout->addLayout(aiForm);
+        auto* aiHint=new QLabel(tr("Spielernamen werden pro Spiel gespeichert. Automatik erkennt eindeutige Titel und Menüs aus der Game-Quelle; bei unklaren Bildern bleibt das zuletzt erkannte Profil aktiv. Battlefield kann bereits konfiguriert werden, die Highlight-Erkennung dafür folgt. Der KI-Test muss nach OBS-Neustart wieder aktiviert werden."),analysisPage);
+        aiHint->setWordWrap(true);
+        aiLayout->addWidget(aiHint);aiLayout->addStretch();
+        addPage(analysisPage,tr("KI-Test"));
         pages->setCurrentIndex(active_);
         auto* updates=new QPushButton(tr("Nach Updates suchen"),&dialog);
         manualUpdateButton_=updates;
@@ -482,6 +726,10 @@ class ShortsDock final : public QWidget {
             next.directory=destination.isEmpty()?QString():QDir::cleanPath(destination);
             next.video=exportVideo->isChecked();
             next.xml=exportXml->isChecked();
+            next.autoReels=autoReels->isChecked();next.keepRaw=keepRaw->isChecked();
+            if(next.directory!=exportSettings_.directory&&outputs_.busy()){QMessageBox::warning(&dialog,tr("Ausgabe aktiv"),tr("Bitte zuerst CaptureIQ-Aufnahme und Replay-Puffer stoppen, um den Content-Ordner zu ändern."));return;}
+            if(next.autoReels!=exportSettings_.autoReels&&outputs_.replaying()){QMessageBox::warning(&dialog,tr("Replay aktiv"),tr("Bitte zuerst den Replay-Puffer stoppen."));return;}
+            if(next.autoReels&&!next.video){QMessageBox::warning(&dialog,tr("Highlight-Reels"),tr("Für den Test muss Fertiges Video aktiviert sein."));return;}
             next.editor=captureiq::ExportEditor(editor->currentData().toInt());
             next.preRoll=preRoll->value();
             next.postRoll=postRoll->value();
@@ -500,7 +748,7 @@ class ShortsDock final : public QWidget {
                         :tr("Die Exporteinstellungen konnten nicht gespeichert werden."));
                     return;
                 }
-                exportSettings_=next;
+                exportSettings_=next;outputs_.setAutomaticReels(next.autoReels);outputs_.setContentDirectory(next.directory);
             }
             for(int mode=0;mode<2;++mode){
                 const auto& f=fields[mode];if(f.busy)continue;
@@ -512,6 +760,30 @@ class ShortsDock final : public QWidget {
                 recordMode_=clipcore::output_mode(recordModeBox->currentData().toInt());
                 replayMode_=clipcore::output_mode(replayModeBox->currentData().toInt());
             }
+            const auto source=aiSource->currentData().toString();
+            storeName();editedGames.manual=editProfile;editedGames.source=source;
+            editedGames.automatic=autoGame->isChecked();editedGames.fps=aiRate->currentData().toInt();
+            if(aiToggle->isChecked()&&editedGames.automatic&&source.isEmpty()){
+                QMessageBox::warning(&dialog,tr("KI-Test"),tr("Automatische Spielerkennung benötigt die Game-Quelle."));return;
+            }
+            if(aiToggle->isChecked()&&!editedGames.automatic&&editedGames.manual==clipcore::GameProfile::CodMultiplayer&&editedGames.codName.isEmpty()){
+                QMessageBox::warning(&dialog,tr("KI-Test"),tr("Für den Multiplayer-Killfeed bitte deinen CoD-Spielernamen eingeben."));return;
+            }
+            if(!captureiq::saveGameSettings(gameSettingsPath_,editedGames)){
+                QMessageBox::warning(&dialog,tr("Spielprofile"),tr("Spielprofile konnten nicht gespeichert werden."));return;
+            }
+            const bool changed=source!=analysisSource_||editedGames.automatic!=gameSettings_.automatic||editedGames.manual!=gameSettings_.manual||editedGames.codName!=gameSettings_.codName||editedGames.battlefieldName!=gameSettings_.battlefieldName||editedGames.fps!=analysisFps_;
+            if(changed&&analysisRunning_)stopAnalysis();
+            gameSettings_=editedGames;analysisSource_=source;analysisFps_=gameSettings_.fps;
+            if(changed||!analysisRunning_){
+                profileGate_={};applyGameProfile(gameSettings_.automatic?clipcore::GameProfile::Unknown:gameSettings_.manual);
+            }
+            if(aiToggle->isChecked()&&!analysisRunning_){
+                if(!startAnalysis()){
+                    QMessageBox::warning(&dialog,tr("KI-Test"),tr("Die lokale Analyse konnte nicht gestartet werden."));
+                    aiToggle->setChecked(false);
+                }
+            }else if(!aiToggle->isChecked())stopAnalysis();
             applyResolution();requestSave();updateTools();updateStatus();dialog.accept();
         });
         const bool accepted=dialog.exec()==QDialog::Accepted;
@@ -889,6 +1161,13 @@ class ShortsDock final : public QWidget {
 public:
     ShortsDock() {
         loadExportSettings();
+        if(char* gamePath=obs_module_config_path("game-profiles.json")){
+            gameSettingsPath_=QString::fromUtf8(gamePath);bfree(gamePath);gameSettings_=captureiq::loadGameSettings(gameSettingsPath_);
+        }
+        analysisSource_=gameSettings_.source;analysisFps_=gameSettings_.fps;
+        applyGameProfile(gameSettings_.automatic?clipcore::GameProfile::Unknown:gameSettings_.manual);
+        outputs_.setAutomaticReels(exportSettings_.autoReels);outputs_.setContentDirectory(exportSettings_.directory);
+        if(!exportConfigPath_.isEmpty())reelExporter_.loadQueue(QFileInfo(exportConfigPath_).absolutePath());
         auto* layout=new QVBoxLayout(this);
         layout->setContentsMargins(6,6,6,6);
         layout->setSpacing(6);
@@ -1032,6 +1311,18 @@ public:
         settingsButton_->setIcon(settingsIcon);settingsButton_->setIconSize(QSize(16,16));settingsButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
         sourceTools->addWidget(settingsButton_);
         connect(settingsButton_,&QToolButton::clicked,this,[this]{showSettings();});
+        auto* contentButton=new QToolButton(sourceTools);
+        contentButton->setAutoRaise(true);
+        QPixmap folderPixels(64,64);folderPixels.fill(Qt::transparent);
+        {QPainter painter(&folderPixels);painter.setRenderHint(QPainter::Antialiasing);
+         const auto color=palette().color(QPalette::ButtonText);
+         painter.setPen(QPen(color,5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));painter.setBrush(Qt::NoBrush);
+         QPainterPath folder;folder.moveTo(6,16);folder.lineTo(24,16);folder.lineTo(30,23);folder.lineTo(57,23);folder.lineTo(57,51);folder.lineTo(6,51);folder.closeSubpath();painter.drawPath(folder);}
+        contentButton->setIcon(QIcon(folderPixels));contentButton->setIconSize(QSize(16,16));
+        contentButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        contentButton->setToolTip(tr("Content-Ordner öffnen"));contentButton->setAccessibleName(tr("Content-Ordner öffnen"));
+        connect(contentButton,&QToolButton::clicked,this,[this]{openContentDirectory(exportSettings_.directory,true);});
+        sourceTools->addWidget(contentButton);
         layout->addWidget(sourceTools);
         manualRow_=new QWidget(this);
         auto* manualLayout=new QHBoxLayout(manualRow_);manualLayout->setContentsMargins(0,0,0,0);manualLayout->setSpacing(4);
@@ -1066,7 +1357,7 @@ public:
             syncOutputs();if(outputs_.busy()||camera_.busy())outputTimer_->start();
         });
         connect(saveManualReplay_,&QToolButton::clicked,this,[this]{
-            if(frontendReady_&&clipcore::manual_controls(replayMode_))outputs_.saveReplay();
+            if(frontendReady_&&clipcore::manual_controls(replayMode_))requestReplaySave();
             updateStatus();
         });
         connect(add_,&QToolButton::clicked,this,[this]{showAddPopup();});
@@ -1078,6 +1369,17 @@ public:
         });
         timer_=new QTimer(this);timer_->setInterval(1500);
         connect(timer_,&QTimer::timeout,this,[this]{refresh();});
+        analysisStatus_=new QLabel(this);analysisStatus_->setWordWrap(true);analysisStatus_->hide();
+        layout->addWidget(analysisStatus_);
+        analysisTimer_=new QTimer(this);analysisTimer_->setInterval(500);
+        connect(analysisTimer_,&QTimer::timeout,this,[this]{pollAnalysis();});
+        reelStatus_=new QLabel(this);reelStatus_->setWordWrap(true);reelStatus_->hide();layout->addWidget(reelStatus_);
+        reelExporter_.completed=[this](bool success){
+            reelMessage(reelExporter_.status());
+            if(!success)blog(LOG_WARNING,"[CaptureIQ Export] %s: %s",reelExporter_.status().toUtf8().constData(),reelExporter_.errorDetails().toUtf8().constData());
+        };
+        reelTimer_=new QTimer(this);reelTimer_->setInterval(1000);
+        connect(reelTimer_,&QTimer::timeout,this,[this]{if(exportSettings_.autoReels&&analysisRunning_&&outputs_.replaying())requestReplaySave(true);pumpReels();});reelTimer_->start();
         outputTimer_=new QTimer(this);outputTimer_->setInterval(100);
         connect(outputTimer_,&QTimer::timeout,this,[this]{syncOutputs();});
         updateTools();
@@ -1203,7 +1505,7 @@ public:
         pending_=false;ready_=true;updateTools();syncExistingOutputs();
     }
     void pauseForCollection(){
-        ++collectionRevision_;
+        stopAnalysis();++collectionRevision_;
         outputTimer_->stop();camera_.shutdown();outputs_.shutdown();
         if(ready_){
             for(int mode=0;mode<2;++mode)savedJson_[mode]=serialize(mode);
@@ -1244,6 +1546,8 @@ public:
     void syncOutputs(){
         camera_.tick(canvases_[Live]->snapshot());
         outputs_.tick(canvases_[Shorts]->snapshot());
+        collectSavedReels();
+        if(outputs_.takeSaveRequest()&&!exportSettings_.autoReels)requestReplaySave();
         updateStatus();
         if(!outputs_.busy()&&!camera_.busy()){outputTimer_->stop();applyResolution();}
     }
@@ -1261,15 +1565,15 @@ public:
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: if(clipcore::follows_obs(replayMode_))outputs_.stopReplay();break;
         case OBS_FRONTEND_EVENT_RECORDING_PAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(true);break;
         case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(false);break;
-        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: ++collectionRevision_;frontendReady_=false;camera_.shutdown();outputs_.shutdown();break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: stopAnalysis();++collectionRevision_;frontendReady_=false;camera_.shutdown();outputs_.shutdown();break;
         case OBS_FRONTEND_EVENT_PROFILE_CHANGED: frontendReady_=frontendLoaded_;syncExistingOutputs();break;
         default:return;
         }
         syncOutputs();
         if(outputs_.busy()||camera_.busy())outputTimer_->start();
     }
-    ~ShortsDock() override{camera_.shutdown();outputs_.shutdown();stopUpdateCheck();}
-    void shutdown(){timer_->stop();outputTimer_->stop();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
+    ~ShortsDock() override{stopAnalysis();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();}
+    void shutdown(){stopAnalysis();timer_->stop();outputTimer_->stop();if(reelTimer_)reelTimer_->stop();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();

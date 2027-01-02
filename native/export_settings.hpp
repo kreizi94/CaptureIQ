@@ -21,12 +21,14 @@ struct ExportSettings {
     QString directory=defaultExportDirectory();
     bool video=true;
     bool xml=true;
+    bool autoReels=false;
+    bool keepRaw=true;
     ExportEditor editor=ExportEditor::Resolve;
     int preRoll=5;
     int postRoll=5;
     bool operator==(const ExportSettings& other)const{
         return directory==other.directory&&video==other.video&&xml==other.xml&&
-               editor==other.editor&&preRoll==other.preRoll&&postRoll==other.postRoll;
+               autoReels==other.autoReels&&keepRaw==other.keepRaw&&editor==other.editor&&preRoll==other.preRoll&&postRoll==other.postRoll;
     }
 };
 enum class ExportPathError { None, InvalidDirectory, InvalidOptions, ConfigWrite };
@@ -53,7 +55,10 @@ inline ExportSettings loadExportSettings(const QString& configPath){
     if(!path.isEmpty()&&QDir::isAbsolutePath(path))settings.directory=QDir::cleanPath(path);
     settings.video=json.value("video").toBool(settings.video);
     settings.xml=json.value("xml").toBool(settings.xml);
+    settings.autoReels=json.value("autoReels").toBool(false);
+    settings.keepRaw=json.value("keepRaw").toBool(true);
     if(!settings.video&&!settings.xml)settings.video=true;
+    if(!settings.video)settings.autoReels=false;
     settings.editor=exportEditorFromId(json.value("editor").toString());
     settings.preRoll=std::clamp(json.value("preRoll").toInt(settings.preRoll),0,maxExportHandleSeconds);
     settings.postRoll=std::clamp(json.value("postRoll").toInt(settings.postRoll),0,maxExportHandleSeconds);
@@ -62,7 +67,7 @@ inline ExportSettings loadExportSettings(const QString& configPath){
 inline ExportPathError saveExportSettings(const QString& configPath,const ExportSettings& settings,bool validateDirectory){
     const auto& path=settings.directory;
     if(path.isEmpty()||!QDir::isAbsolutePath(path))return ExportPathError::InvalidDirectory;
-    if((!settings.video&&!settings.xml)||settings.preRoll<0||settings.postRoll<0||
+    if((!settings.video&&!settings.xml)||(settings.autoReels&&!settings.video)||settings.preRoll<0||settings.postRoll<0||
        settings.preRoll>maxExportHandleSeconds||settings.postRoll>maxExportHandleSeconds)
         return ExportPathError::InvalidOptions;
     // A changed destination must be writable. Changing options for a previously
@@ -78,7 +83,7 @@ inline ExportPathError saveExportSettings(const QString& configPath,const Export
     if(!file.open(QIODevice::WriteOnly))return ExportPathError::ConfigWrite;
     const auto bytes=QJsonDocument(QJsonObject{
         {"directory",QDir::cleanPath(path)},{"video",settings.video},{"xml",settings.xml},
-        {"editor",exportEditorId(settings.editor)},{"preRoll",settings.preRoll},{"postRoll",settings.postRoll}
+        {"autoReels",settings.autoReels},{"keepRaw",settings.keepRaw},{"editor",exportEditorId(settings.editor)},{"preRoll",settings.preRoll},{"postRoll",settings.postRoll}
     }).toJson();
     if(file.write(bytes)!=bytes.size()||!file.commit())return ExportPathError::ConfigWrite;
     return ExportPathError::None;
