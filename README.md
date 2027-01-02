@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.13.2-dev
+# CaptureIQ — Entwicklungsstand 0.13.3-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -73,3 +73,6 @@ Die Vorschau-Kopfzeile zeigt die Auflösung und FPS in einer kompakten, einzeili
 
 ## KI-Test: gezielter Multiplayer-Killfeed (0.13.2)
 Ein kleines Fenster links (42 % Breite, 40–66 % Bildhöhe) ist auf realen CoD-Hardcore-Multiplayer-Bildern kalibriert. Die Erkennung verarbeitet OCR-Boxen mit ihren Koordinaten, toleriert einzelne Namensfehler, sucht den Verursacher links und ein Opfer auf derselben Zeile rechts, unterdrückt Wiederholungen für vier Sekunden seit letzter Sichtung und lässt den Shorts-Vergleich weiterhin zu. Der Ausschnitt nutzt denselben begrenzten GPU-Sampler. Die Regeln sind heuristisch, nicht als Waffen-/Kill-Identifikation verifiziert. Warzone-/DMZ-spezifische Profile, Audioanalyse und Multikill-Gruppierung folgen separat; die generischen Bereiche bleiben wählbar.
+
+## Content-Ordner (0.13.3)
+Der Ordner-Button im Dock öffnet den aktuell eingestellten Exportordner im Finder. Über das kleine Auswahlmenü lässt sich alternativ der CaptureIQ-Shorts-Unterordner des OBS-Aufnahmeverzeichnisses öffnen. Ein nicht erreichbarer Ordner wird gemeldet; nur der noch nicht angelegte Standard-Exportordner kann beim Öffnen erzeugt werden. Der Button startet keine Aufnahme und keine Analyse.
