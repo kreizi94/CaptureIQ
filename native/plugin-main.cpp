@@ -68,7 +68,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.13.4-dev"
+#define CAPTUREIQ_VERSION "0.13.5-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
@@ -198,10 +198,12 @@ class ShortsDock final : public QWidget {
         if(reelMarkers_.size()>2048)reelMarkers_.erase(reelMarkers_.begin(),reelMarkers_.end()-2048);
     }
     void reelMessage(const QString& text){if(reelStatus_){reelStatus_->setText(text);reelStatus_->show();}}
-    void requestReplaySave(){
-        if(!exportSettings_.autoReels||!exportSettings_.video||!analysisRunning_){outputs_.saveReplay();return;}
+    void requestReplaySave(bool automatic=false){
+        if(!exportSettings_.autoReels||!exportSettings_.video||!analysisRunning_){if(!automatic)outputs_.saveReplay();return;}
         collectReelMarkers();
-        if(pendingReel_||outputs_.replayWriting()){reelMessage(tr("Replay wird bereits gespeichert"));return;}
+        if(pendingReel_||outputs_.replayWriting()||outputs_.replayStopping())return;
+        auto marks=automatic?clipcore::matureMarkers(reelMarkers_,outputs_.replayClock()):reelMarkers_;
+        if(automatic&&marks.empty())return;
         if(reelMarkers_.empty()){reelMessage(tr("Keine neuen Highlight-Kandidaten · kein zusätzliches Replay gespeichert"));return;}
         if(!reelExporter_.available()||!reelExporter_.canQueue()){
             reelMessage(tr("Export nicht bereit (FFmpeg oder Warteschlange) · keine zusätzliche Datei"));return;
@@ -210,7 +212,7 @@ class ShortsDock final : public QWidget {
             reelMessage(tr("Exportordner nicht verfügbar · bitte Einstellungen prüfen"));return;
         }
         captureiq::ReelExporter::Job job;
-        job.folder=exportSettings_.directory;job.marks=reelMarkers_;
+        job.folder=exportSettings_.directory;job.marks=std::move(marks);
         // XML is not yet implemented: keep the original whenever it is selected.
         job.keepRaw=exportSettings_.keepRaw||exportSettings_.xml;
         if(outputs_.saveReplay()){pendingReel_=std::move(job);reelMessage(tr("Highlight-Replay wird gespeichert"));}
@@ -571,11 +573,11 @@ class ShortsDock final : public QWidget {
         exportXml->setChecked(exportSettings_.xml);
         formatLayout->addWidget(exportVideo);
         formatLayout->addWidget(exportXml);
-        auto* autoReels=new QCheckBox(tr("Highlight-Reels beim Replay-Speichern erzeugen (Test)"),formatGroup);
+        auto* autoReels=new QCheckBox(tr("Highlights automatisch sichern und Reels erstellen (Test)"),formatGroup);
         auto* keepRaw=new QCheckBox(tr("CaptureIQ-Rohdatei behalten"),formatGroup);
-        autoReels->setChecked(exportSettings_.autoReels);keepRaw->setChecked(exportSettings_.keepRaw);
+        autoReels->setChecked(exportSettings_.autoReels);autoReels->setEnabled(!outputs_.replaying());keepRaw->setChecked(exportSettings_.keepRaw);
         formatLayout->addWidget(autoReels);formatLayout->addWidget(keepRaw);
-        auto* testHint=new QLabel(tr("Video-Test mit FFmpeg: Export erst nach Ende der OBS-Ausgaben. XML wird noch nicht erzeugt; bei gewähltem XML bleibt die Rohdatei erhalten. Ohne neue Kandidaten wird kein zusätzliches Shorts-Replay gespeichert."),formatGroup);
+        auto* testHint=new QLabel(tr("Highlights werden automatisch aus einem privaten 90-Sekunden-Puffer gesichert. Der normale OBS-Puffer bleibt unverändert. Export erst nach Ende der OBS-Ausgaben. XML wird noch nicht erzeugt; bei gewähltem XML bleibt die Rohdatei erhalten. Ohne neue Kandidaten wird kein zusätzliches Shorts-Replay gespeichert."),formatGroup);
         testHint->setWordWrap(true);formatLayout->addWidget(testHint);
         exportLayout->addWidget(formatGroup);
 
@@ -707,6 +709,7 @@ class ShortsDock final : public QWidget {
             next.video=exportVideo->isChecked();
             next.xml=exportXml->isChecked();
             next.autoReels=autoReels->isChecked();next.keepRaw=keepRaw->isChecked();
+            if(next.autoReels!=exportSettings_.autoReels&&outputs_.replaying()){QMessageBox::warning(&dialog,tr("Replay aktiv"),tr("Bitte zuerst den Replay-Puffer stoppen."));return;}
             if(next.autoReels&&!next.video){QMessageBox::warning(&dialog,tr("Highlight-Reels"),tr("Für den Test muss Fertiges Video aktiviert sein."));return;}
             next.editor=captureiq::ExportEditor(editor->currentData().toInt());
             next.preRoll=preRoll->value();
@@ -726,7 +729,7 @@ class ShortsDock final : public QWidget {
                         :tr("Die Exporteinstellungen konnten nicht gespeichert werden."));
                     return;
                 }
-                exportSettings_=next;
+                exportSettings_=next;outputs_.setAutomaticReels(next.autoReels);
             }
             for(int mode=0;mode<2;++mode){
                 const auto& f=fields[mode];if(f.busy)continue;
@@ -1132,6 +1135,8 @@ class ShortsDock final : public QWidget {
 public:
     ShortsDock() {
         loadExportSettings();
+        outputs_.setAutomaticReels(exportSettings_.autoReels);
+        if(!exportConfigPath_.isEmpty())reelExporter_.loadQueue(QFileInfo(exportConfigPath_).absolutePath());
         auto* layout=new QVBoxLayout(this);
         layout->setContentsMargins(6,6,6,6);
         layout->setSpacing(6);
@@ -1346,7 +1351,7 @@ public:
             if(!success)blog(LOG_WARNING,"[CaptureIQ Export] %s: %s",reelExporter_.status().toUtf8().constData(),reelExporter_.errorDetails().toUtf8().constData());
         };
         reelTimer_=new QTimer(this);reelTimer_->setInterval(1000);
-        connect(reelTimer_,&QTimer::timeout,this,[this]{pumpReels();});reelTimer_->start();
+        connect(reelTimer_,&QTimer::timeout,this,[this]{if(exportSettings_.autoReels&&analysisRunning_&&outputs_.replaying())requestReplaySave(true);pumpReels();});reelTimer_->start();
         outputTimer_=new QTimer(this);outputTimer_->setInterval(100);
         connect(outputTimer_,&QTimer::timeout,this,[this]{syncOutputs();});
         updateTools();
@@ -1514,7 +1519,7 @@ public:
         camera_.tick(canvases_[Live]->snapshot());
         outputs_.tick(canvases_[Shorts]->snapshot());
         collectSavedReels();
-        if(outputs_.takeSaveRequest())requestReplaySave();
+        if(outputs_.takeSaveRequest()&&!exportSettings_.autoReels)requestReplaySave();
         updateStatus();
         if(!outputs_.busy()&&!camera_.busy()){outputTimer_->stop();applyResolution();}
     }
