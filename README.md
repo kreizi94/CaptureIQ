@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.13.3-dev
+# CaptureIQ — Entwicklungsstand 0.13.4-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -76,3 +76,6 @@ Ein kleines Fenster links (42 % Breite, 40–66 % Bildhöhe) ist auf realen CoD-
 
 ## Content-Ordner (0.13.3)
 Der Ordner-Button im Dock öffnet den aktuell eingestellten Exportordner im Finder. Über das kleine Auswahlmenü lässt sich alternativ der CaptureIQ-Shorts-Unterordner des OBS-Aufnahmeverzeichnisses öffnen. Ein nicht erreichbarer Ordner wird gemeldet; nur der noch nicht angelegte Standard-Exportordner kann beim Öffnen erzeugt werden. Der Button startet keine Aufnahme und keine Analyse.
+
+## Experimenteller Reel-Export (0.13.4)
+Unter Exportieren kann der Video-Test explizit aktiviert werden. Bei einem OBS-Replay-Speichersignal werden neue KI-Zeitmarken gesammelt, der zusätzliche CaptureIQ-Replay-Speichervorgang bei fehlenden neuen Kandidaten ausgelassen und gleichzeitige Saves abgefangen (globaler OBS-Puffer unverändert). Bei neuen Kandidaten muss der OBS-Muxer weiterhin eine temporäre vollständige Rohdatei schreiben. Der Export wartet auf das Ende aktiver OBS-Ausgaben, verarbeitet höchstens vier vorgemerkte Replay-Jobs nacheinander und bestimmt anhand der Video-Paketzeit und gemessenen Videodauer die Ausschnitte (12 s davor, 8 s danach, zusammengefasste überlappende Fenster, bis 60 s). Benötigt lokal installiertes ffmpeg/ffprobe; VideoToolbox H.264, bei Fehler begrenzter libx264-Fallback, AAC-Mix aller enthaltenen Audiospuren, ursprüngliche Auflösung und Bildrate. Bei aktiv gewordener OBS-Ausgabe wird ein laufender Export abgebrochen, Rohdatei bleibt erhalten. Nach erfolgreicher Prüfung aller erzeugten MP4s kann die private Replay-Rohdatei optional gelöscht werden, sofern kein XML gewünscht ist. XML ist noch nicht implementiert; bei gewähltem XML wird die Rohdatei immer behalten. Die Warteschlange und Marker sind derzeit sitzungsbezogen; bei OBS-Ende oder Fehler bleiben die Rohdateien erhalten. Kein Export wird automatisch gestartet, solange der Test deaktiviert ist. Die Zuordnung von OBS-Paketzeit und OCR-Zeit muss in OBS verifiziert werden.
