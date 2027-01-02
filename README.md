@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.12.2-dev
+# CaptureIQ — Entwicklungsstand 0.13.0-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -15,6 +15,9 @@ Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau im Qt-Do
 Unter Einstellungen → Export wird der gemeinsame Zielordner für künftige fertige Reels und XML-Dateien unabhängig von Szenensammlungen gespeichert. OBS-Aufnahmen und Replay-Dateien bleiben unverändert im OBS-Aufnahmeordner. Der Exportordner wird beim Start nicht abgefragt (auch wenn ein externes Laufwerk getrennt ist). Standardziel: `Movies/CaptureIQ Exports` im Benutzerverzeichnis. Im gleichen Reiter werden fertiges Video und XML-Timeline unabhängig gewählt (mindestens ein Format), das Schnittprogramm (DaVinci Resolve, Premiere Pro, Final Cut Pro) und der zusätzliche XML-Vor-/Nachlauf (0–300 s, Standard je 5 s) gespeichert. XML-Einstellungen sind bei reinem Videoexport deaktiviert, bleiben aber erhalten. Die Zeitreserven gelten nur für die spätere XML-Timeline und werden auf vorhandenes Material begrenzt. Die Einstellungen sind vorbereitet; tatsächliche Ausgabe der Videos und kompatible XML-Dateien folgen mit der KI- und Exportpipeline.
 
 Für die KI ist zuerst eine Echtzeit-Analyse geplant: bereits gerenderte Bilder niedrig aufgelöst und in begrenzter Abtastrate an einen unabhängigen Worker übergeben, ohne den OBS-Renderthread zu blockieren oder einen weiteren Videoencoder zu starten. Bei Rückstau nur Analyse-Samples auslassen, niemals Aufnahme- oder Streamframes. Finale Videos und XML nach Erkennung aus gespeichertem Material erstellen. Erst nach vergleichbaren Belastungstests entscheiden, ob die nachgelagerte Analyse benötigt wird.
+
+## KI-Test: lokale Warzone-HUD-Erkennung (0.13.0)
+Unter Einstellungen → KI-Test lässt sich ein nur für diese OBS-Sitzung aktiver Test einschalten. Er nutzt vorhandene 540 × 960 Shorts-Vorschaubilder ohne neuen GPU-Readback oder Encoder; bei pausierter/verdeckter Vorschau wartet er. Ein Worker nimmt maximal zwei Samples pro Sekunde an, ohne Warteschlange bei Überlastung. Apple Vision erkennt englische/deutsche HUD-Texte lokal; feste Wortregeln und Entprellung markieren Eliminierungs- und Team-Wipe-Kandidaten. Das Dock zeigt Samplezahl, Kandidaten, OCR-Dauer, Fehler und übersprungene Samples; OBS-Log enthält Kandidaten mit Framezeit. Nach drei aufeinanderfolgenden Fehlern wird der Test beendet. Keine Audioanalyse, keine Speicherung von OCR-Rohtext, keine fertigen Clips, kein XML; Textsignale müssen im sichtbaren Hochformat enthalten sein. Kandidaten können falsch erkannt werden, insbesondere in Menüs; Test mit tatsächlichem Gameplay erforderlich. Für einen A/B-Test dieselbe OBS-Konfiguration mit und ohne KI-Test 30 Minuten messen. Die Ergebnisse dienen zur Entscheidung über den nächsten Analysepfad.
 
 ## Entwicklung
 - [Native Bedienung und Abnahme](native/README.md)
