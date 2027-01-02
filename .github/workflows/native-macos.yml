@@ -50,6 +50,10 @@ jobs:
         run: |
           xcrun clang++ -std=c++17 tests/preview_reuse_test.cpp -o "$RUNNER_TEMP/captureiq-preview-reuse-test"
           "$RUNNER_TEMP/captureiq-preview-reuse-test"
+      - name: Test highlight candidate classification and deduplication
+        run: |
+          xcrun clang++ -std=c++17 tests/highlight_detection_test.cpp -o "$RUNNER_TEMP/captureiq-highlight-detection-test"
+          "$RUNNER_TEMP/captureiq-highlight-detection-test"
       - name: Verify TLS transport with system libcurl
         shell: bash
         run: |
