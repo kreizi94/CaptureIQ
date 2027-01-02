@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.13.1-dev
+# CaptureIQ — Entwicklungsstand 0.13.2-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -70,3 +70,6 @@ Aufnahme und Replay haben je einen persistenten Modus: Automatisch (folgt OBS), 
 Drei Modi: fertiges Reel ohne zusätzliche Projektdatei, Schnittprojekt (XML + referenzierte Medien), oder beides. Zielprogramme DaVinci Resolve, Premiere Pro und Final Cut Pro mit geeigneten XML-Dialekten. Individueller Vor-/Nachlauf nur in der XML-Timeline: 30 Sekunden Reel + je 5 Sekunden verfügbare Aufnahme = 40 Sekunden Timeline; Marker kennzeichnen den eigentlichen KI-Schnitt. Keine Löschung globaler OBS-Medien; temporäres CaptureIQ-Rohmaterial nur nach erfolgreichem finalem Render und wenn nicht von XML benötigt. Analyse, Render und XML-Export sind noch nicht implementiert.
 
 Die Vorschau-Kopfzeile zeigt die Auflösung und FPS in einer kompakten, einzeiligen Anzeige. Ein themenspezifischer Play/Pause-Button steuert die Vorschau. Bei sehr schmalem Dock ist die vollständige Information als Tooltip verfügbar.
+
+## KI-Test: gezielter Multiplayer-Killfeed (0.13.2)
+Ein kleines Fenster links (42 % Breite, 40–66 % Bildhöhe) ist auf realen CoD-Hardcore-Multiplayer-Bildern kalibriert. Die Erkennung verarbeitet OCR-Boxen mit ihren Koordinaten, toleriert einzelne Namensfehler, sucht den Verursacher links und ein Opfer auf derselben Zeile rechts, unterdrückt Wiederholungen für vier Sekunden seit letzter Sichtung und lässt den Shorts-Vergleich weiterhin zu. Der Ausschnitt nutzt denselben begrenzten GPU-Sampler. Die Regeln sind heuristisch, nicht als Waffen-/Kill-Identifikation verifiziert. Warzone-/DMZ-spezifische Profile, Audioanalyse und Multikill-Gruppierung folgen separat; die generischen Bereiche bleiben wählbar.
