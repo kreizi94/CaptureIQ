@@ -53,6 +53,9 @@
 #include <QEvent>
 #include <util/config-file.h>
 #include <QMessageBox>
+#include <QFileDialog>
+#include <util/bmem.h>
+#include "export_settings.hpp"
 #ifndef CAPTUREIQ_BUILD
 #define CAPTUREIQ_BUILD 0
 #endif
@@ -60,7 +63,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.12.1-dev"
+#define CAPTUREIQ_VERSION "0.12.2-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
@@ -133,6 +136,15 @@ public:
 class ShortsDock final : public QWidget {
     static constexpr int Shorts=0,Live=1;
     int active_=Shorts;
+    QString exportConfigPath_;
+    QString exportDirectory_=captureiq::defaultExportDirectory();
+    void loadExportSettings(){
+        char* path=obs_module_config_path("export-settings.json");
+        if(!path)return;
+        exportConfigPath_=QString::fromUtf8(path);
+        bfree(path);
+        exportDirectory_=captureiq::loadExportDirectory(exportConfigPath_);
+    }
     std::array<clipcore::SourceSelection,2> selections_;
     std::array<VideoCanvas*,2> canvases_{};
     std::array<captureiq::SourceList*,2> lists_{};
@@ -357,6 +369,24 @@ class ShortsDock final : public QWidget {
             enable();
             pages->addTab(page,mode==Shorts?tr("Shorts / Aufnahme"):tr("Live / Kamera"));
         }
+        auto* exportPage=new QWidget(pages);
+        auto* exportLayout=new QVBoxLayout(exportPage);
+        auto* exportLabel=new QLabel(tr("Ordner für fertige Videos und XML-Dateien"),exportPage);
+        exportLayout->addWidget(exportLabel);
+        auto* pathRow=new QHBoxLayout;
+        auto* exportPath=new QLineEdit(exportDirectory_,exportPage);
+        exportLabel->setBuddy(exportPath);
+        auto* browse=new QPushButton(tr("Auswählen…"),exportPage);
+        pathRow->addWidget(exportPath,1);pathRow->addWidget(browse);
+        exportLayout->addLayout(pathRow);
+        connect(browse,&QPushButton::clicked,exportPage,[&]{
+            const auto directory=QFileDialog::getExistingDirectory(&dialog,tr("Exportordner auswählen"),exportPath->text());
+            if(!directory.isEmpty())exportPath->setText(directory);
+        });
+        auto* exportHint=new QLabel(tr("Aufnahmen und Replay-Dateien bleiben im OBS-Aufnahmeordner. Die Einstellung gilt für die geplante Reel- und XML-Exportfunktion, die noch nicht aktiv ist."),exportPage);
+        exportHint->setWordWrap(true);
+        exportLayout->addWidget(exportHint);exportLayout->addStretch();
+        pages->addTab(exportPage,tr("Export"));
         pages->setCurrentIndex(active_);
         auto* updates=new QPushButton(tr("Nach Updates suchen"),&dialog);
         manualUpdateButton_=updates;
@@ -384,6 +414,19 @@ class ShortsDock final : public QWidget {
                     pages->setCurrentIndex(mode);
                     QMessageBox::warning(&dialog,tr("Bildrate nicht verfügbar"),tr("Bitte eine Bildrate wählen, die zum globalen OBS-Takt passt."));return;
                 }
+            }
+            const auto destination=exportPath->text().trimmed();
+            if(destination!=exportDirectory_){
+                const auto error=captureiq::saveExportDirectory(exportConfigPath_,destination);
+                if(error!=captureiq::ExportPathError::None){
+                    pages->setCurrentWidget(exportPage);
+                    QMessageBox::warning(&dialog,tr("Exportordner"),
+                        error==captureiq::ExportPathError::InvalidDirectory
+                        ?tr("Bitte einen vorhandenen, beschreibbaren Ordner auswählen.")
+                        :tr("Der Exportordner konnte nicht gespeichert werden."));
+                    return;
+                }
+                exportDirectory_=QDir::cleanPath(destination);
             }
             for(int mode=0;mode<2;++mode){
                 const auto& f=fields[mode];if(f.busy)continue;
@@ -771,6 +814,7 @@ class ShortsDock final : public QWidget {
     void updatePicker(){updateTools();}
 public:
     ShortsDock() {
+        loadExportSettings();
         auto* layout=new QVBoxLayout(this);
         layout->setContentsMargins(6,6,6,6);
         layout->setSpacing(6);
