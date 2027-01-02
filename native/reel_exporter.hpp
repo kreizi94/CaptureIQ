@@ -64,7 +64,9 @@ private:
             // have been atomically published. Never touch the global OBS file.
             const auto raw=QFileInfo(active_->raw);
             bool retained=true;
-            if(!active_->keepRaw&&raw.isFile()&&!raw.isSymLink()&&raw.dir().dirName()==QStringLiteral("CaptureIQ Shorts")&&raw.fileName().startsWith(QStringLiteral("Replay")))
+            const bool legacy=raw.dir().dirName()==QStringLiteral("CaptureIQ Shorts")&&raw.fileName().startsWith(QStringLiteral("Replay"));
+            const bool unified=raw.dir().canonicalPath()==QDir(active_->folder).canonicalPath()&&raw.fileName().startsWith(QStringLiteral("CaptureIQ-Replay-"));
+            if(!active_->keepRaw&&raw.isFile()&&!raw.isSymLink()&&(legacy||unified))
                 retained=!QFile::remove(active_->raw);
             finish(true,QStringLiteral("%1 Reel(s) exportiert%2").arg(ranges_.size()).arg(retained?QStringLiteral(" · Rohdatei behalten"):QString()));return;
         }
