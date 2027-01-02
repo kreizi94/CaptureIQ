@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.12.1-dev
+# CaptureIQ — Entwicklungsstand 0.12.2-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -9,6 +9,12 @@ Aktuell: Quellenauswahl, eigenständige pausierbare Hochformat-Vorschau im Qt-Do
 - Bei laufender CaptureIQ-Ausgabe und sichtbarer Vorschau kann die vorhandene SDR-Rendertextur derselben Hochformat-Komposition einmalig verkleinert werden. Identität und OBS-Tick müssen passen; bei inkompatiblen Formaten oder fehlendem Ausgabetakt wird weiterhin direkt gerendert. Keine Änderung an Ausgabequalität, Encoder, Audio oder Puffer.
 - Die Vorschau protokolliert die Zahl der wiederverwendeten und direkt gerenderten Frames. Es bleibt ein begrenzter GPU/CPU-Readback für Qt erforderlich; bei pausierter Vorschau erfolgt kein Readback. Keine behauptete Performance-Einsparung ohne Laufzeitmessung.
 - A/B-Test mit 0.11.0: gleicher OBS-Neustart, Spielszene, Encoderanzahl, konfigurierte Puffer und Qualität, jeweils Vorschau sichtbar und pausiert messen. Prüfen: Vorschaufarbe, Anordnung, FPS, Dock-Wechsel sowie Replay-Dateien (Spuren, Auflösung, FPS, Integrität). Bei Verschlechterung nicht veröffentlichen. Die Optimierung allein erklärt oder behebt keine Kodierungsspitzen bei pausierter Vorschau.
+
+## Export-Ziel und Echtzeit-Analyse
+
+Unter Einstellungen → Export wird der gemeinsame Zielordner für künftige fertige Reels und XML-Dateien unabhängig von Szenensammlungen gespeichert. OBS-Aufnahmen und Replay-Dateien bleiben unverändert im OBS-Aufnahmeordner. Der Exportordner wird beim Start nicht abgefragt (auch wenn ein externes Laufwerk getrennt ist). Standardziel: `Movies/CaptureIQ Exports` im Benutzerverzeichnis. Die Einstellung ist vorbereitet; echte Exporte sind noch nicht implementiert.
+
+Für die KI ist zuerst eine Echtzeit-Analyse geplant: bereits gerenderte Bilder niedrig aufgelöst und in begrenzter Abtastrate an einen unabhängigen Worker übergeben, ohne den OBS-Renderthread zu blockieren oder einen weiteren Videoencoder zu starten. Bei Rückstau nur Analyse-Samples auslassen, niemals Aufnahme- oder Streamframes. Finale Videos und XML nach Erkennung aus gespeichertem Material erstellen. Erst nach vergleichbaren Belastungstests entscheiden, ob die nachgelagerte Analyse benötigt wird.
 
 ## Entwicklung
 - [Native Bedienung und Abnahme](native/README.md)
