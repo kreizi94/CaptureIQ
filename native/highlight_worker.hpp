@@ -39,7 +39,7 @@ private:
             OcrResult result;
             try{result=recognizeHud(sample.image);}catch(...){result={};}
             auto kind=result.ok?gate.accept(sample.time,clipcore::classifyHud(result.lines)):clipcore::HighlightKind::None;
-            const auto feedCount=result.ok?feed.accept(sample.time,result.lines):0;
+            const auto feedCount=result.ok?feed.accept(sample.time,result.boxes):0;
             const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
