@@ -58,6 +58,8 @@
 #include <util/bmem.h>
 #include "export_settings.hpp"
 #include "highlight_worker.hpp"
+#include "gameplay_sampler.hpp"
+#include <QStringList>
 #ifndef CAPTUREIQ_BUILD
 #define CAPTUREIQ_BUILD 0
 #endif
@@ -65,7 +67,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.13.0-dev"
+#define CAPTUREIQ_VERSION "0.13.1-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
@@ -160,11 +162,15 @@ class ShortsDock final : public QWidget {
     QTimer* analysisTimer_{};
     QLabel* analysisStatus_{};
     captureiq::HighlightWorker analysis_;
-    uint64_t analysisSerial_{},analysisFirstTime_{},analysisMarkers_{};
+    captureiq::GameplaySampler gameplaySampler_;
+    QString analysisSource_,analysisNames_;
+    clipcore::AnalysisRegion analysisRegion_=clipcore::AnalysisRegion::Left;
+    int analysisFps_=1;
+    uint64_t analysisSerial_{},analysisFirstTime_{},analysisMarkers_{},analysisFeedMarkers_{};
     bool analysisRunning_{};
     void stopAnalysis(){
         if(analysisTimer_)analysisTimer_->stop();
-        analysisRunning_=false;analysis_.stop();
+        analysisRunning_=false;gameplaySampler_.stop();analysis_.stop();
         if(analysisStatus_)analysisStatus_->hide();
     }
     bool startAnalysis(){
@@ -172,15 +178,33 @@ class ShortsDock final : public QWidget {
         return false;
 #else
         if(analysisRunning_)return true;
-        if(!analysis_.start())return false;
-        analysisSerial_=analysisFirstTime_=analysisMarkers_=0;
-        analysisRunning_=true;analysisStatus_->show();analysisTimer_->start();
+        std::vector<std::string> names;
+        if(!analysisSource_.isEmpty()&&(analysisRegion_==clipcore::AnalysisRegion::Left||analysisRegion_==clipcore::AnalysisRegion::Right)){
+            for(const auto& name:analysisNames_.split(',',Qt::SkipEmptyParts)){
+                if(names.size()>=8)break;
+                names.push_back(name.trimmed().toStdString());
+            }
+        }
+        if(!analysis_.start(std::move(names)))return false;
+        if(!analysisSource_.isEmpty()&&!gameplaySampler_.start(analysisSource_,analysisRegion_,analysisFps_)){
+            analysis_.stop();return false;
+        }
+        analysisSerial_=analysisFirstTime_=analysisMarkers_=analysisFeedMarkers_=0;
+        analysisRunning_=true;analysisStatus_->show();
+        analysisTimer_->setInterval(analysisSource_.isEmpty()?500:250);
+        analysisTimer_->start();
         return true;
 #endif
     }
     void pollAnalysis(){
         if(!analysisRunning_)return;
         const auto stats=analysis_.stats();
+        const bool gameplay=!analysisSource_.isEmpty();
+        if(gameplay&&gameplaySampler_.errors()>=3){
+            blog(LOG_WARNING,"[CaptureIQ KI-Test] stopped after repeated source sampling errors");
+            stopAnalysis();analysisStatus_->setText(tr("KI-Test gestoppt: Gameplay-Bild konnte nicht gelesen werden."));analysisStatus_->show();
+            return;
+        }
         if(stats.consecutiveErrors>=3){
             blog(LOG_WARNING,"[CaptureIQ KI-Test] stopped after repeated Vision errors: %s",stats.lastError.c_str());
             stopAnalysis();
@@ -196,18 +220,27 @@ class ShortsDock final : public QWidget {
                 stats.lastKind==clipcore::HighlightKind::TeamWipe?"Team-Wipe-Kandidat":"Eliminierungs-Kandidat",
                 seconds,static_cast<unsigned long long>(time));
         }
-        const bool available=ready_&&frontendReady_&&active_==Shorts&&dockTabActive_&&isVisible()&&preview_->isChecked();
+        if(stats.feedMarkers!=analysisFeedMarkers_){
+            const auto count=stats.feedMarkers-analysisFeedMarkers_;analysisFeedMarkers_=stats.feedMarkers;
+            blog(LOG_INFO,"[CaptureIQ KI-Test] %llu new player-name feed candidates (OBS frame time %llu ns)",
+                static_cast<unsigned long long>(count),static_cast<unsigned long long>(stats.lastFeedTimestamp));
+        }
+        const bool available=ready_&&frontendReady_&&(gameplay?gameplaySampler_.active():
+            (active_==Shorts&&dockTabActive_&&isVisible()&&preview_->isChecked()));
+        if(gameplay&&!available){QImage stale;uint64_t time=0;gameplaySampler_.take(stale,time);}
         if(available){
             QImage image;uint64_t time=0;
-            if(canvases_[Shorts]->tryAnalysisSample(analysisSerial_,image,time)){
+            const bool sampled=gameplay?gameplaySampler_.take(image,time):canvases_[Shorts]->tryAnalysisSample(analysisSerial_,image,time);
+            if(sampled){
                 if(!analysisFirstTime_)analysisFirstTime_=time;
                 analysis_.submit(std::move(image),time);
             }
+            if(gameplay&&analysis_.readyForSample())gameplaySampler_.request();
         }
-        analysisStatus_->setText(tr("KI-Test: %1 · %2 Kandidaten · %3 Bilder · %4 ms · %5 übersprungen · %6 Fehler")
-            .arg(available?tr("Aktiv"):tr("Warte auf Shorts-Vorschau"))
-            .arg(qulonglong(stats.markers)).arg(qulonglong(stats.samples))
-            .arg(stats.lastMs,0,'f',0).arg(qulonglong(stats.skipped)).arg(qulonglong(stats.errors)));
+        analysisStatus_->setText(tr("KI-Test: %1 · HUD %2 · Feed %3 · %4 Bilder · %5 ms · %6 übersprungen · %7 Fehler")
+            .arg(available?(gameplay?tr("Gameplay"):tr("Shorts")):(gameplay?tr("Warte auf aktive Quelle"):tr("Warte auf Shorts-Vorschau")))
+            .arg(qulonglong(stats.markers)).arg(qulonglong(stats.feedMarkers)).arg(qulonglong(stats.samples))
+            .arg(stats.lastMs,0,'f',0).arg(qulonglong(stats.skipped)).arg(qulonglong(stats.errors+(gameplay?gameplaySampler_.errors():0))));
     }
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
@@ -510,7 +543,48 @@ class ShortsDock final : public QWidget {
         aiToggle->setEnabled(false);
 #endif
         aiLayout->addWidget(aiToggle);
-        auto* aiHint=new QLabel(tr("Lokale Texterkennung aus der laufenden Shorts-Vorschau (max. 2 Bilder/s). Kandidaten werden im Dock gezählt und mit Zeitmarken im OBS-Log protokolliert. Keine Medienexporte, keine zusätzlichen Encoder. Fehlende HUD-Bereiche werden nicht erkannt. Der Test endet beim OBS-Neustart."),analysisPage);
+        auto* aiForm=new QFormLayout;
+        aiForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        auto* aiSource=new QComboBox(analysisPage);
+        aiSource->addItem(tr("Shorts-Vorschau (Vergleich)"),QString());
+        std::vector<clipcore::Input> availableSources;
+        obs_enum_sources(collect,&availableSources);
+        std::sort(availableSources.begin(),availableSources.end(),[](const auto& a,const auto& b){return a.name<b.name;});
+        for(const auto& source:availableSources){
+            if(!source.video||source.uuid.empty()||source.kind=="group"||source.kind=="scene")continue;
+            aiSource->addItem(QString::fromStdString(source.name),QString::fromStdString(source.uuid));
+        }
+        if(const auto i=aiSource->findData(analysisSource_);i>=0)aiSource->setCurrentIndex(i);
+        aiForm->addRow(tr("Bildquelle"),aiSource);
+        auto* aiRegion=new QComboBox(analysisPage);
+        aiRegion->addItem(tr("Linker HUD-Bereich"),int(clipcore::AnalysisRegion::Left));
+        aiRegion->addItem(tr("Rechter HUD-Bereich"),int(clipcore::AnalysisRegion::Right));
+        aiRegion->addItem(tr("Bildmitte"),int(clipcore::AnalysisRegion::Center));
+        aiRegion->addItem(tr("Gesamtes Gameplay"),int(clipcore::AnalysisRegion::Full));
+        aiRegion->setCurrentIndex(aiRegion->findData(int(analysisRegion_)));
+        aiForm->addRow(tr("Analysebereich"),aiRegion);
+        auto* aiRate=new QComboBox(analysisPage);
+        aiRate->addItem(tr("1 Bild/s (sparsam)"),1);
+        aiRate->addItem(tr("2 Bilder/s"),2);
+        aiRate->setCurrentIndex(aiRate->findData(analysisFps_));
+        aiForm->addRow(tr("Bilderkennung"),aiRate);
+        auto* aiNames=new QLineEdit(analysisNames_,analysisPage);
+        aiNames->setPlaceholderText(tr("Spielernamen, durch Komma getrennt"));
+        aiNames->setMaxLength(200);
+        aiForm->addRow(tr("Spielername(n)"),aiNames);
+        aiLayout->addLayout(aiForm);
+        auto updateAiFields=[=]{
+            const bool source=aiToggle->isChecked()&&!aiSource->currentData().toString().isEmpty();
+            aiSource->setEnabled(aiToggle->isChecked());
+            aiRegion->setEnabled(source);aiRate->setEnabled(source);
+            const auto region=clipcore::AnalysisRegion(aiRegion->currentData().toInt());
+            aiNames->setEnabled(source&&(region==clipcore::AnalysisRegion::Left||region==clipcore::AnalysisRegion::Right));
+        };
+        connect(aiToggle,&QCheckBox::toggled,analysisPage,[updateAiFields](bool){updateAiFields();});
+        connect(aiSource,qOverload<int>(&QComboBox::currentIndexChanged),analysisPage,[updateAiFields](int){updateAiFields();});
+        connect(aiRegion,qOverload<int>(&QComboBox::currentIndexChanged),analysisPage,[updateAiFields](int){updateAiFields();});
+        updateAiFields();
+        auto* aiHint=new QLabel(tr("Nur bereits aktive Quellen werden analysiert. Gameplay benötigt einen kleinen zusätzlichen GPU-Ausschnitt; kein zusätzlicher Encoder. Bei seitlichem HUD können Spielernamen als weiterer Kandidat erkannt werden, noch nicht als bestätigter Kill. Shorts-Vergleich nutzt nur vorhandene Vorschaubilder (2 Bilder/s). Keine Medienexporte. Der Test endet beim OBS-Neustart; Änderungen starten den Test neu."),analysisPage);
         aiHint->setWordWrap(true);
         aiLayout->addWidget(aiHint);aiLayout->addStretch();
         addPage(analysisPage,tr("KI-Test"));
@@ -577,6 +651,13 @@ class ShortsDock final : public QWidget {
                 recordMode_=clipcore::output_mode(recordModeBox->currentData().toInt());
                 replayMode_=clipcore::output_mode(replayModeBox->currentData().toInt());
             }
+            const auto source=aiSource->currentData().toString();
+            const auto region=clipcore::AnalysisRegion(aiRegion->currentData().toInt());
+            const int fps=aiRate->currentData().toInt();
+            const auto names=aiNames->text().trimmed();
+            const bool changed=source!=analysisSource_||region!=analysisRegion_||fps!=analysisFps_||names!=analysisNames_;
+            if(changed&&analysisRunning_)stopAnalysis();
+            analysisSource_=source;analysisRegion_=region;analysisFps_=fps;analysisNames_=names;
             if(aiToggle->isChecked()&&!analysisRunning_){
                 if(!startAnalysis()){
                     QMessageBox::warning(&dialog,tr("KI-Test"),tr("Die lokale Analyse konnte nicht gestartet werden."));
