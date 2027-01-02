@@ -54,6 +54,7 @@
 #include <util/config-file.h>
 #include <QMessageBox>
 #include <QFileDialog>
+#include <QScrollArea>
 #include <util/bmem.h>
 #include "export_settings.hpp"
 #ifndef CAPTUREIQ_BUILD
@@ -137,13 +138,13 @@ class ShortsDock final : public QWidget {
     static constexpr int Shorts=0,Live=1;
     int active_=Shorts;
     QString exportConfigPath_;
-    QString exportDirectory_=captureiq::defaultExportDirectory();
+    captureiq::ExportSettings exportSettings_;
     void loadExportSettings(){
         char* path=obs_module_config_path("export-settings.json");
         if(!path)return;
         exportConfigPath_=QString::fromUtf8(path);
         bfree(path);
-        exportDirectory_=captureiq::loadExportDirectory(exportConfigPath_);
+        exportSettings_=captureiq::loadExportSettings(exportConfigPath_);
     }
     std::array<clipcore::SourceSelection,2> selections_;
     std::array<VideoCanvas*,2> canvases_{};
@@ -273,7 +274,17 @@ class ShortsDock final : public QWidget {
         dialog.setWindowTitle(tr("CaptureIQ – Einstellungen"));
         auto* root=new QVBoxLayout(&dialog);
         auto* pages=new QTabWidget(&dialog);
-        root->addWidget(pages);
+        root->addWidget(pages,1);
+        dialog.resize(510,650);
+        // Keep the content accessible even on small displays or large OBS fonts.
+        auto addPage=[pages](QWidget* page,const QString& name){
+            auto* scroll=new QScrollArea(pages);
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setWidgetResizable(true);
+            scroll->setWidget(page);
+            pages->addTab(scroll,name);
+            return scroll;
+        };
         struct Page {
             QCheckBox* inherit{};
             QSpinBox* width{};
@@ -339,8 +350,11 @@ class ShortsDock final : public QWidget {
             auto* hint=new QLabel(tr("Die verfügbaren Bildraten richten sich nach den globalen OBS-Einstellungen."),page);
             hint->setWordWrap(true);layout->addWidget(hint);
             if(mode==Shorts){
-                auto* group=new QGroupBox(tr("Aufnahme & Replay"),page);
-                auto* groupForm=new QFormLayout(group);
+                auto* group=new QGroupBox(tr("Aufnahme && Replay"),page);
+                auto* groupLayout=new QVBoxLayout(group);
+                auto* groupForm=new QFormLayout;
+                groupForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+                groupLayout->addLayout(groupForm);
                 auto makeMode=[&](clipcore::OutputMode current){
                     auto* box=new QComboBox(group);
                     box->addItem(tr("Automatisch mit OBS"),int(clipcore::OutputMode::Automatic));
@@ -352,8 +366,10 @@ class ShortsDock final : public QWidget {
                 recordModeBox=makeMode(recordMode_);replayModeBox=makeMode(replayMode_);
                 groupForm->addRow(tr("Aufnahme"),recordModeBox);
                 groupForm->addRow(tr("Replay-Puffer"),replayModeBox);
-                auto* modeHelp=new QLabel(tr("Manuell: eigenständiger Start im Dock. Für manuelle Ausgaben wird derzeit der erweiterte OBS-Ausgabemodus mit eigenem Aufnahmeencoder benötigt."),group);
-                modeHelp->setWordWrap(true);groupForm->addRow(modeHelp);
+                auto* modeHelp=new QLabel(tr("Manuell: Start im Dock. Erfordert den erweiterten OBS-Ausgabemodus mit eigenem Aufnahmeencoder."),group);
+                modeHelp->setWordWrap(true);
+                modeHelp->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
+                groupLayout->addWidget(modeHelp);
                 layout->addWidget(group);
             }
             if(field.busy){
@@ -367,14 +383,14 @@ class ShortsDock final : public QWidget {
             field.inherit->setEnabled(!field.busy);
             connect(field.inherit,&QCheckBox::toggled,page,[enable](bool){enable();});
             enable();
-            pages->addTab(page,mode==Shorts?tr("Shorts / Aufnahme"):tr("Live / Kamera"));
+            addPage(page,mode==Shorts?tr("Shorts / Aufnahme"):tr("Live / Kamera"));
         }
         auto* exportPage=new QWidget(pages);
         auto* exportLayout=new QVBoxLayout(exportPage);
         auto* exportLabel=new QLabel(tr("Ordner für fertige Videos und XML-Dateien"),exportPage);
         exportLayout->addWidget(exportLabel);
         auto* pathRow=new QHBoxLayout;
-        auto* exportPath=new QLineEdit(exportDirectory_,exportPage);
+        auto* exportPath=new QLineEdit(exportSettings_.directory,exportPage);
         exportLabel->setBuddy(exportPath);
         auto* browse=new QPushButton(tr("Auswählen…"),exportPage);
         pathRow->addWidget(exportPath,1);pathRow->addWidget(browse);
@@ -383,10 +399,56 @@ class ShortsDock final : public QWidget {
             const auto directory=QFileDialog::getExistingDirectory(&dialog,tr("Exportordner auswählen"),exportPath->text());
             if(!directory.isEmpty())exportPath->setText(directory);
         });
-        auto* exportHint=new QLabel(tr("Aufnahmen und Replay-Dateien bleiben im OBS-Aufnahmeordner. Die Einstellung gilt für die geplante Reel- und XML-Exportfunktion, die noch nicht aktiv ist."),exportPage);
+        auto* formatGroup=new QGroupBox(tr("Exportformat"),exportPage);
+        auto* formatLayout=new QVBoxLayout(formatGroup);
+        auto* exportVideo=new QCheckBox(tr("Fertiges Video"),formatGroup);
+        auto* exportXml=new QCheckBox(tr("Bearbeitbare XML-Timeline"),formatGroup);
+        exportVideo->setChecked(exportSettings_.video);
+        exportXml->setChecked(exportSettings_.xml);
+        formatLayout->addWidget(exportVideo);
+        formatLayout->addWidget(exportXml);
+        exportLayout->addWidget(formatGroup);
+
+        auto* xmlGroup=new QGroupBox(tr("XML-Timeline"),exportPage);
+        auto* xmlLayout=new QVBoxLayout(xmlGroup);
+        auto* xmlForm=new QFormLayout;
+        xmlForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        auto* editor=new QComboBox(xmlGroup);
+        editor->addItem(tr("DaVinci Resolve"),int(captureiq::ExportEditor::Resolve));
+        editor->addItem(tr("Adobe Premiere Pro"),int(captureiq::ExportEditor::Premiere));
+        editor->addItem(tr("Final Cut Pro"),int(captureiq::ExportEditor::FinalCut));
+        editor->setCurrentIndex(editor->findData(int(exportSettings_.editor)));
+        xmlForm->addRow(tr("Schnittprogramm"),editor);
+        auto makeHandle=[xmlGroup,xmlForm](const QString& name,int current){
+            auto* spin=new QSpinBox(xmlGroup);
+            spin->setRange(0,captureiq::maxExportHandleSeconds);
+            spin->setSuffix(QStringLiteral(" s"));
+            spin->setValue(current);
+            xmlForm->addRow(name,spin);
+            return spin;
+        };
+        auto* preRoll=makeHandle(tr("Vorlauf"),exportSettings_.preRoll);
+        auto* postRoll=makeHandle(tr("Nachlauf"),exportSettings_.postRoll);
+        xmlLayout->addLayout(xmlForm);
+        auto* durationInfo=new QLabel(xmlGroup);
+        durationInfo->setWordWrap(true);
+        durationInfo->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
+        xmlLayout->addWidget(durationInfo);
+        auto updateDuration=[=]{
+            durationInfo->setText(tr("Beispiel: 30 s Reel + %1 s Vorlauf + %2 s Nachlauf = bis zu %3 s Timeline. Nur vorhandenes Material; das fertige Reel bleibt unverändert.")
+                .arg(preRoll->value()).arg(postRoll->value()).arg(30+preRoll->value()+postRoll->value()));
+        };
+        connect(preRoll,qOverload<int>(&QSpinBox::valueChanged),xmlGroup,[updateDuration](int){updateDuration();});
+        connect(postRoll,qOverload<int>(&QSpinBox::valueChanged),xmlGroup,[updateDuration](int){updateDuration();});
+        connect(exportXml,&QCheckBox::toggled,xmlGroup,&QWidget::setEnabled);
+        xmlGroup->setEnabled(exportXml->isChecked());
+        updateDuration();
+        exportLayout->addWidget(xmlGroup);
+        auto* exportHint=new QLabel(tr("OBS-Aufnahmen und Replay-Dateien bleiben im OBS-Aufnahmeordner. Die Exportoptionen werden gespeichert; die automatische Erstellung von Videos und XML folgt mit der KI-Funktion."),exportPage);
         exportHint->setWordWrap(true);
+        exportHint->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
         exportLayout->addWidget(exportHint);exportLayout->addStretch();
-        pages->addTab(exportPage,tr("Export"));
+        auto* exportTab=addPage(exportPage,tr("Export"));
         pages->setCurrentIndex(active_);
         auto* updates=new QPushButton(tr("Nach Updates suchen"),&dialog);
         manualUpdateButton_=updates;
@@ -415,18 +477,30 @@ class ShortsDock final : public QWidget {
                     QMessageBox::warning(&dialog,tr("Bildrate nicht verfügbar"),tr("Bitte eine Bildrate wählen, die zum globalen OBS-Takt passt."));return;
                 }
             }
+            captureiq::ExportSettings next=exportSettings_;
             const auto destination=exportPath->text().trimmed();
-            if(destination!=exportDirectory_){
-                const auto error=captureiq::saveExportDirectory(exportConfigPath_,destination);
+            next.directory=destination.isEmpty()?QString():QDir::cleanPath(destination);
+            next.video=exportVideo->isChecked();
+            next.xml=exportXml->isChecked();
+            next.editor=captureiq::ExportEditor(editor->currentData().toInt());
+            next.preRoll=preRoll->value();
+            next.postRoll=postRoll->value();
+            if(!next.video&&!next.xml){
+                pages->setCurrentWidget(exportTab);
+                QMessageBox::warning(&dialog,tr("Exportformat"),tr("Bitte mindestens ein Exportformat auswählen."));
+                return;
+            }
+            if(!(next==exportSettings_)){
+                const auto error=captureiq::saveExportSettings(exportConfigPath_,next,next.directory!=exportSettings_.directory);
                 if(error!=captureiq::ExportPathError::None){
-                    pages->setCurrentWidget(exportPage);
-                    QMessageBox::warning(&dialog,tr("Exportordner"),
+                    pages->setCurrentWidget(exportTab);
+                    QMessageBox::warning(&dialog,tr("Export"),
                         error==captureiq::ExportPathError::InvalidDirectory
                         ?tr("Bitte einen vorhandenen, beschreibbaren Ordner auswählen.")
-                        :tr("Der Exportordner konnte nicht gespeichert werden."));
+                        :tr("Die Exporteinstellungen konnten nicht gespeichert werden."));
                     return;
                 }
-                exportDirectory_=QDir::cleanPath(destination);
+                exportSettings_=next;
             }
             for(int mode=0;mode<2;++mode){
                 const auto& f=fields[mode];if(f.busy)continue;
