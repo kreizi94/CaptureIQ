@@ -1,4 +1,4 @@
-# CaptureIQ — Entwicklungsstand 0.13.0-dev
+# CaptureIQ — Entwicklungsstand 0.13.1-dev
 
 CaptureIQ Shorts ist ein experimentelles natives OBS-Dock für 9:16. CaptureIQ Studio (16:9) folgt später als eigenständiges Plugin mit gemeinsamer CaptureIQ-Core-Basis. Das Produktziel ist ein kostenloser, lokaler Workflow ohne verpflichtende Cloud-API.
 
@@ -18,6 +18,9 @@ Für die KI ist zuerst eine Echtzeit-Analyse geplant: bereits gerenderte Bilder 
 
 ## KI-Test: lokale Warzone-HUD-Erkennung (0.13.0)
 Unter Einstellungen → KI-Test lässt sich ein nur für diese OBS-Sitzung aktiver Test einschalten. Er nutzt vorhandene 540 × 960 Shorts-Vorschaubilder ohne neuen GPU-Readback oder Encoder; bei pausierter/verdeckter Vorschau wartet er. Ein Worker nimmt maximal zwei Samples pro Sekunde an, ohne Warteschlange bei Überlastung. Apple Vision erkennt englische/deutsche HUD-Texte lokal; feste Wortregeln und Entprellung markieren Eliminierungs- und Team-Wipe-Kandidaten. Das Dock zeigt Samplezahl, Kandidaten, OCR-Dauer, Fehler und übersprungene Samples; OBS-Log enthält Kandidaten mit Framezeit. Nach drei aufeinanderfolgenden Fehlern wird der Test beendet. Keine Audioanalyse, keine Speicherung von OCR-Rohtext, keine fertigen Clips, kein XML; Textsignale müssen im sichtbaren Hochformat enthalten sein. Kandidaten können falsch erkannt werden, insbesondere in Menüs; Test mit tatsächlichem Gameplay erforderlich. Für einen A/B-Test dieselbe OBS-Konfiguration mit und ohne KI-Test 30 Minuten messen. Die Ergebnisse dienen zur Entscheidung über den nächsten Analysepfad.
+
+## KI-Test: unabhängige Gameplay-Quelle (0.13.1)
+Im KI-Test ist alternativ zur bisherigen Shorts-Vorschau eine vorhandene Videoquelle wählbar. Bei aktivem Gameplay kann links, rechts, mittig oder das ganze Bild erfasst werden (1 Bild/s standardmäßig, optional 2). Die bereits aktive OBS-Quelle wird punktuell in eine begrenzte Textur gerendert (maximal 518400 Pixel) und nach zwei OBS-Ticks gelesen; keine aktive OCR-Queue, kein zweiter Encoder, keine neue Capture-Instanz. Die zusätzliche Renderarbeit ist zu messen. Nicht aktive Quellen werden nicht aktiviert. Optionale Spielernamen werden in seitlichen Bereichen am Anfang einer OCR-Zeile gesucht; Wiederholungen werden zwölf Sekunden seit letztem Auftreten unterdrückt. Feed-Kandidaten und HUD-Kandidaten sind bewusst getrennte Zähler und können falsch positiv sein, z. B. in Menüs; keine bestätigten Kill-Zahlen. Namen werden nur im Sitzungsspeicher verarbeitet, nicht in Logs geschrieben. Keine automatische Speicherung oder Schnittentscheidung. Test: getrennte Vergleichsläufe Shorts vs. Game-Quelle links/rechts/ganze Aufnahme bei 1 Bild/s, jeweils mit unveränderter Aufnahmequalität. Bei GPU- oder OCR-Fehlern wird der Test beendet.
 
 ## Entwicklung
 - [Native Bedienung und Abnahme](native/README.md)
