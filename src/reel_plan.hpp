@@ -5,6 +5,17 @@
 #include <vector>
 namespace clipcore {
 struct ReelRange { double start{},end{}; uint64_t lastMarker{}; };
+// Save after an eight-second tail, or batch every 30 seconds in continuous action.
+// Drop expired markers rather than repeatedly requesting a replay they cannot be in.
+inline std::vector<uint64_t> matureMarkers(std::vector<uint64_t> marks,uint64_t now){
+    constexpr uint64_t sec=1000000000ULL;
+    marks.erase(std::remove_if(marks.begin(),marks.end(),[&](uint64_t t){return t>now||now-t>75*sec;}),marks.end());
+    if(marks.empty())return {};
+    std::sort(marks.begin(),marks.end());
+    if(now-marks.back()<8*sec&&now-marks.front()<30*sec)return {};
+    marks.erase(std::remove_if(marks.begin(),marks.end(),[&](uint64_t t){return now-t<8*sec;}),marks.end());
+    return marks;
+}
 // End time is the timestamp of the last video frame (+ frame duration).
 // Work in file-relative seconds, using the measured video duration, never
 // configured replay length or the time when the muxer finished writing.
