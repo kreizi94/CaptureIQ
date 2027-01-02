@@ -10,7 +10,7 @@ namespace captureiq {
 class HighlightWorker {
 public:
     struct Stats {
-        uint64_t samples{},skipped{},errors{},consecutiveErrors{},markers{},lastTimestamp{};
+        uint64_t samples{},skipped{},errors{},consecutiveErrors{},markers{},lastTimestamp{},feedMarkers{},lastFeedTimestamp{};
         std::string lastError;
         double lastMs{};
         clipcore::HighlightKind lastKind=clipcore::HighlightKind::None;
@@ -23,7 +23,9 @@ private:
     bool stopping_=false,busy_=false,pending_=false;
     Sample sample_;
     Stats stats_;
+    std::vector<std::string> names_;
     void run(){
+        clipcore::PlayerFeedGate feed(names_);
         clipcore::HighlightGate gate;
         for(;;){
             Sample sample;
@@ -37,12 +39,14 @@ private:
             OcrResult result;
             try{result=recognizeHud(sample.image);}catch(...){result={};}
             auto kind=result.ok?gate.accept(sample.time,clipcore::classifyHud(result.lines)):clipcore::HighlightKind::None;
+            const auto feedCount=result.ok?feed.accept(sample.time,result.lines):0;
             const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 busy_=false;++stats_.samples;stats_.lastMs=ms;
                 if(!result.ok){++stats_.errors;++stats_.consecutiveErrors;stats_.lastError=result.error;}
                 else stats_.consecutiveErrors=0;
+                if(feedCount){stats_.feedMarkers+=feedCount;stats_.lastFeedTimestamp=sample.time;}
                 if(kind!=clipcore::HighlightKind::None){
                     ++stats_.markers;stats_.lastKind=kind;stats_.lastTimestamp=sample.time;
                 }
@@ -51,10 +55,14 @@ private:
     }
 public:
     ~HighlightWorker(){stop();}
-    bool start(){
+    bool start(std::vector<std::string> names={}){
         if(thread_.joinable())return true;
-        stopping_=false;stats_={};
+        stopping_=false;stats_={};names_=std::move(names);
         try{thread_=std::thread([this]{run();});return true;}catch(...){return false;}
+    }
+    bool readyForSample(){
+        std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
+        return lock&&!stopping_&&thread_.joinable()&&!busy_&&!pending_;
     }
     bool submit(QImage image,uint64_t time){
         std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
