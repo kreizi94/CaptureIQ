@@ -95,9 +95,9 @@ private:
         void trackReplay(){
             lastVideoEnd=0;savedEnd=0;writing=false;replayTracked=true;
             obs_output_add_packet_callback(output,onPacket,this);
-            auto* signals=obs_output_get_signal_handler(output);
-            signal_handler_connect(signals,"saving",onOwnSaving,this);
-            signal_handler_connect(signals,"saved",onOwnSaved,this);
+            auto* handler=obs_output_get_signal_handler(output);
+            signal_handler_connect(handler,"saving",onOwnSaving,this);
+            signal_handler_connect(handler,"saved",onOwnSaved,this);
         }
         static void onSaving(void* param,calldata_t*){static_cast<Slot*>(param)->saveRequested=true;}
         static void onStop(void* param,calldata_t* data){
@@ -109,9 +109,9 @@ private:
             if(output){
                 if(replayTracked){
                     obs_output_remove_packet_callback(output,onPacket,this);
-                    auto* signals=obs_output_get_signal_handler(output);
-                    signal_handler_disconnect(signals,"saving",onOwnSaving,this);
-                    signal_handler_disconnect(signals,"saved",onOwnSaved,this);
+                    auto* handler=obs_output_get_signal_handler(output);
+                    signal_handler_disconnect(handler,"saving",onOwnSaving,this);
+                    signal_handler_disconnect(handler,"saved",onOwnSaved,this);
                 }
                 signal_handler_disconnect(obs_output_get_signal_handler(output),"stop",onStop,this);
                 obs_output_release(output);
@@ -125,6 +125,7 @@ private:
         }
     };
     Slot recording_,replay_;
+    bool automaticReels_{};
     obs_canvas_t* canvas_{};
     obs_source_t* source_{};
     PortraitComposition* composition_{};
@@ -217,6 +218,7 @@ private:
         if(!divisor)return fail(slot,"Gewählte FPS passen nicht zum globalen OBS-Bildtakt. Bitte CaptureIQ-Einstellungen prüfen.");
         auto* settings=duplicate(obs_output_get_settings(slot.global));
         if(!configurePath(settings,replay)){obs_data_release(settings);return fail(slot,"Aufnahmeverzeichnis nicht verfügbar");}
+        if(replay&&automaticReels_)obs_data_set_int(settings,"max_time_sec",90);
         auto* name=replay?"CaptureIQ Shorts Replay":"CaptureIQ Shorts Recording";
         slot.output=obs_output_create(id.toUtf8().constData(),name,settings,nullptr);
         obs_data_release(settings);
@@ -286,6 +288,7 @@ private:
         const uint32_t divisor=requested.valid()?clipcore::frame_divisor(globalRate,requested):1;
         if(!divisor)return fail(slot,"Gewählte FPS passen nicht zum globalen OBS-Bildtakt.");
         if(!configurePath(profile.output.get(),replay))return fail(slot,"Aufnahmeverzeichnis nicht verfügbar");
+        if(replay&&automaticReels_)obs_data_set_int(profile.output.get(),"max_time_sec",90);
         const auto* name=replay?"CaptureIQ Shorts Manual Replay":"CaptureIQ Shorts Manual Recording";
         slot.output=obs_output_create(profile.outputId.toUtf8().constData(),name,profile.output.get(),nullptr);
         if(!slot.output)return fail(slot,"Manuelle CaptureIQ-Ausgabe konnte nicht erstellt werden");
@@ -373,6 +376,8 @@ public:
     std::vector<SavedReplay> takeSavedReplays(){
         std::lock_guard<std::mutex> lock(replay_.savedMutex);std::vector<SavedReplay> out;out.swap(replay_.saved);return out;
     }
+    void setAutomaticReels(bool value){automaticReels_=value;}
+    uint64_t replayClock()const{return replay_.lastVideoEnd.load();}
     bool replayWriting()const{return replay_.writing.load();}
     bool saveReplay(){
         if(!replay_.output||replay_.stopping||!obs_output_active(replay_.output))return false;
