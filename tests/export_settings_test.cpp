@@ -20,12 +20,14 @@ int main(int argc,char** argv){
     assert(saveExportSettings(config,settings,true)==ExportPathError::None);
     assert(loadExportSettings(config)==settings);
     assert(QDir(media).entryList(QDir::Files|QDir::Hidden).isEmpty());
-    settings.xml=false;settings.preRoll=0;settings.postRoll=10;settings.editor=ExportEditor::Premiere;
+    settings.autoReels=true;settings.keepRaw=false;settings.xml=false;settings.preRoll=0;settings.postRoll=10;settings.editor=ExportEditor::Premiere;
     assert(saveExportSettings(config,settings,false)==ExportPathError::None);
     assert(loadExportSettings(config)==settings);
     settings.video=false;
     assert(saveExportSettings(config,settings,false)==ExportPathError::InvalidOptions);
     settings.xml=true;settings.editor=ExportEditor::FinalCut;
+    assert(saveExportSettings(config,settings,false)==ExportPathError::InvalidOptions);
+    settings.autoReels=false;
     assert(saveExportSettings(config,settings,false)==ExportPathError::None);
     assert(loadExportSettings(config)==settings);
     assert(QDir().rmdir(media));
