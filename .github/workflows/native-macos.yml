@@ -54,6 +54,10 @@ jobs:
         run: |
           xcrun clang++ -std=c++17 tests/highlight_detection_test.cpp -o "$RUNNER_TEMP/captureiq-highlight-detection-test"
           "$RUNNER_TEMP/captureiq-highlight-detection-test"
+      - name: Test game profile classification and switching
+        run: |
+          xcrun clang++ -std=c++17 tests/game_profile_test.cpp -o "$RUNNER_TEMP/captureiq-game-profile-test"
+          "$RUNNER_TEMP/captureiq-game-profile-test"
       - name: Test replay-relative highlight planning and non-overlap
         run: |
           xcrun clang++ -std=c++17 tests/reel_plan_test.cpp -o "$RUNNER_TEMP/captureiq-reel-plan-test"
