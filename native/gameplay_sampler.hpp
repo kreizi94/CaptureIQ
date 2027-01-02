@@ -16,6 +16,7 @@ class GameplaySampler {
     obs_source_t* source_{};
     bool registered_{};
     clipcore::AnalysisRegion region_{clipcore::AnalysisRegion::Left};
+    std::atomic_bool profileProbe_{false};
     uint64_t interval_{1000000000ULL};
     std::atomic_bool inFlight_{false},requested_{false};
     std::atomic_uint64_t captureErrors_{0};
@@ -54,7 +55,7 @@ class GameplaySampler {
         }
         if(!requested_.load()||!source_||obs_source_removed(source_)||!obs_source_active(source_))return;
         if(haveSample_&&now>=lastSample_&&now-lastSample_<interval_)return;
-        const auto c=clipcore::analysisCrop(obs_source_get_width(source_),obs_source_get_height(source_),region_);
+        const auto c=clipcore::analysisCrop(obs_source_get_width(source_),obs_source_get_height(source_),profileProbe_.load()?clipcore::AnalysisRegion::Full:region_);
         if(!c.outW||!c.outH)return;
         requested_=false;lastSample_=now;haveSample_=true;
         if(!target_)target_=gs_texrender_create(GS_BGRA,GS_ZS_NONE);
@@ -92,15 +93,16 @@ public:
     }
     bool active()const{return source_&&!obs_source_removed(source_)&&obs_source_active(source_);}
     uint64_t errors()const{return captureErrors_.load();}
-    void request(){
-        if(!registered_||!active())return;
+    bool request(bool probe=false){
+        if(!registered_||!active())return false;
         bool expected=false;
-        if(inFlight_.compare_exchange_strong(expected,true))requested_=true;
+        if(inFlight_.compare_exchange_strong(expected,true)){profileProbe_=probe;requested_=true;return true;}
+        return false;
     }
-    bool take(QImage& image,uint64_t& time){
+    bool take(QImage& image,uint64_t& time,bool* probe=nullptr){
         std::unique_lock<std::mutex> lock(imageMutex_,std::try_to_lock);
         if(!lock||image_.isNull())return false;
-        image=std::move(image_);image_=QImage();time=imageTime_;inFlight_=false;return true;
+        image=std::move(image_);image_=QImage();time=imageTime_;if(probe)*probe=profileProbe_.load();inFlight_=false;return true;
     }
     void stop(){
         if(registered_){obs_remove_main_rendered_callback(callback,this);registered_=false;}
