@@ -5,6 +5,8 @@
 #include <obs-frontend-api.h>
 #include <QDir>
 #include <QFileInfo>
+#include <vector>
+#include <chrono>
 
 namespace captureiq {
 // A private video-only source, never listed as a user source or mixed into OBS audio.
@@ -49,6 +51,9 @@ struct PortraitComposition {
 };
 
 class CoupledOutput {
+public:
+    struct SavedReplay {QString path;uint64_t videoEndNs{};};
+private:
     struct Slot {
         obs_output_t* output{};
         obs_output_t* global{};
@@ -59,7 +64,41 @@ class CoupledOutput {
         std::atomic_int stopCode{0};
         std::atomic_bool stopped{false};
         std::atomic_bool saveRequested{false};
-        bool savingConnected{};
+        bool savingConnected{},replayTracked{};
+        std::atomic_uint64_t lastVideoEnd{0},savedEnd{0};
+        std::atomic_bool writing{false};
+        std::chrono::steady_clock::time_point writeStarted{};
+        std::mutex savedMutex;
+        std::vector<SavedReplay> saved;
+        static void onPacket(obs_output_t*,encoder_packet* pkt,encoder_packet_time*,void* param){
+            if(!pkt||pkt->type!=OBS_ENCODER_VIDEO||pkt->sys_dts_usec<=0||pkt->timebase_den<=0)return;
+            auto* slot=static_cast<Slot*>(param);
+            const int64_t delta=(pkt->pts-pkt->dts)*int64_t(pkt->timebase_num)*1000000LL/pkt->timebase_den;
+            const int64_t end=pkt->sys_dts_usec+delta+int64_t(pkt->timebase_num)*1000000LL/pkt->timebase_den;
+            if(end<=0)return;
+            const auto time=uint64_t(end)*1000;
+            auto old=slot->lastVideoEnd.load();
+            while(time>old&&!slot->lastVideoEnd.compare_exchange_weak(old,time)){}
+        }
+        static void onOwnSaving(void* param,calldata_t*){
+            auto* slot=static_cast<Slot*>(param);slot->savedEnd=slot->lastVideoEnd.load();
+        }
+        static void onOwnSaved(void* param,calldata_t*){
+            auto* slot=static_cast<Slot*>(param);
+            calldata_t data{};
+            if(proc_handler_call(obs_output_get_proc_handler(slot->output),"get_last_replay",&data)){
+                const auto* path=calldata_string(&data,"path");
+                if(path&&*path){std::lock_guard<std::mutex> lock(slot->savedMutex);slot->saved.push_back({QString::fromUtf8(path),slot->savedEnd.load()});}
+            }
+            calldata_free(&data);slot->writing=false;
+        }
+        void trackReplay(){
+            lastVideoEnd=0;savedEnd=0;writing=false;replayTracked=true;
+            obs_output_add_packet_callback(output,onPacket,this);
+            auto* signals=obs_output_get_signal_handler(output);
+            signal_handler_connect(signals,"saving",onOwnSaving,this);
+            signal_handler_connect(signals,"saved",onOwnSaved,this);
+        }
         static void onSaving(void* param,calldata_t*){static_cast<Slot*>(param)->saveRequested=true;}
         static void onStop(void* param,calldata_t* data){
             auto* slot=static_cast<Slot*>(param);
@@ -68,6 +107,12 @@ class CoupledOutput {
         }
         void release(){
             if(output){
+                if(replayTracked){
+                    obs_output_remove_packet_callback(output,onPacket,this);
+                    auto* signals=obs_output_get_signal_handler(output);
+                    signal_handler_disconnect(signals,"saving",onOwnSaving,this);
+                    signal_handler_disconnect(signals,"saved",onOwnSaved,this);
+                }
                 signal_handler_disconnect(obs_output_get_signal_handler(output),"stop",onStop,this);
                 obs_output_release(output);
             }
@@ -75,7 +120,7 @@ class CoupledOutput {
                 if(savingConnected)signal_handler_disconnect(obs_output_get_signal_handler(global),"saving",onSaving,this);
                 obs_output_release(global);
             }
-            savingConnected=false;saveRequested=false;
+            savingConnected=false;replayTracked=false;saveRequested=false;writing=false;lastVideoEnd=0;savedEnd=0;
             output=nullptr;global=nullptr;stopping=false;stopped=false;stopCode=0;frameRateDivisor=1;manualVideoKey.clear();
         }
     };
@@ -213,6 +258,7 @@ class CoupledOutput {
             obs_output_set_audio_encoder(slot.output,audio,track);
             obs_encoder_release(audio);
         }
+        if(replay)slot.trackReplay();
         if(!obs_output_start(slot.output)){
             const auto error=str(obs_output_get_last_error(slot.output));
             return fail(slot,error.isEmpty()?QString("CaptureIQ-Ausgabe konnte nicht starten"):error);
@@ -271,6 +317,7 @@ class CoupledOutput {
             obs_encoder_set_audio(audio,obs_get_audio());
             obs_output_set_audio_encoder(slot.output,audio,trackIndex++);obs_encoder_release(audio);
         }
+        if(replay)slot.trackReplay();
         if(!obs_output_start(slot.output)){
             const auto error=str(obs_output_get_last_error(slot.output));
             return fail(slot,error.isEmpty()?QString("Manuelle Ausgabe konnte nicht starten"):error);
@@ -283,7 +330,11 @@ class CoupledOutput {
         if(slot.output&&!slot.stopping){slot.stopping=true;obs_output_stop(slot.output);}
     }
     void poll(Slot& slot){
-        if(!slot.output||!slot.stopped.exchange(false))return;
+        if(!slot.output||!slot.stopped.load())return;
+        // OBS can stop the replay encoder while its final mux is still running.
+        // Keep the output signal connection until the file is finalized.
+        if(slot.replayTracked&&slot.writing.load()&&std::chrono::steady_clock::now()-slot.writeStarted<std::chrono::minutes(3))return;
+        if(!slot.stopped.exchange(false))return;
         const int code=slot.stopCode.load();
         if(code!=0){
             slot.error=str(obs_output_get_last_error(slot.output));
@@ -318,18 +369,25 @@ public:
             obs_output_pause(recording_.output,pause);
         }
     }
-    void saveReplay(){
-        if(!replay_.output||replay_.stopping||!obs_output_active(replay_.output))return;
+    bool takeSaveRequest(){return replay_.saveRequested.exchange(false);}
+    std::vector<SavedReplay> takeSavedReplays(){
+        std::lock_guard<std::mutex> lock(replay_.savedMutex);std::vector<SavedReplay> out;out.swap(replay_.saved);return out;
+    }
+    bool replayWriting()const{return replay_.writing.load();}
+    bool saveReplay(){
+        if(!replay_.output||replay_.stopping||!obs_output_active(replay_.output))return false;
+        if(replay_.writing.exchange(true))return false;
+        replay_.writeStarted=std::chrono::steady_clock::now();
         calldata_t data{};
         if(!proc_handler_call(obs_output_get_proc_handler(replay_.output),"save",&data)){
             replay_.error="Replay konnte nicht gespeichert werden";
             blog(LOG_WARNING,"[CaptureIQ Shorts] Replay save procedure unavailable");
+            replay_.writing=false;calldata_free(&data);return false;
         }
-        calldata_free(&data);
+        calldata_free(&data);return true;
     }
     void tick(VideoCanvas::Snapshot snapshot){
         poll(recording_);poll(replay_);
-        if(replay_.saveRequested.exchange(false))saveReplay();
         if(!recording_.output&&!replay_.output){clearCanvas();return;}
         if(composition_)composition_->replace(std::move(snapshot));
     }
