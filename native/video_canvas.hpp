@@ -43,13 +43,13 @@ private:
     clipcore::CanvasSize canvasSize_{};
     bool rendering_{};
     gs_texrender_t* target_{};
-    struct Stage { gs_stagesurf_t* surface{};bool pending{}; };
+    struct Stage { gs_stagesurf_t* surface{};bool pending{};uint64_t time{}; };
     std::array<Stage,2> staging_{};
     size_t nextStage_{};
     clipcore::PreviewFrameGate frameGate_;
     mutable std::mutex frameMutex_;
     QImage latestFrame_;
-    uint64_t frameSerial_{};
+    uint64_t frameSerial_{},latestFrameTime_{};
     std::atomic_bool repaintQueued_{false};
     uint64_t lastPaintedSerial_{},logBaseSerial_{},paintedFrames_{};
     std::atomic_uint64_t reusedFrames_{0},directFrames_{0};
@@ -148,7 +148,7 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(self->frameMutex_);
                         self->latestFrame_=std::move(image);
-                        ++self->frameSerial_;
+                        ++self->frameSerial_;self->latestFrameTime_=slot.time;
                     }
                     // Deliver the newest frame immediately; never queue
                     // a backlog of GUI paint requests or retain old frames.
@@ -191,13 +191,20 @@ private:
         gs_texrender_end(self->target_);
         if(auto* texture=gs_texrender_get_texture(self->target_)){
             gs_stage_texture(slot.surface,texture);
-            slot.pending=true;
+            slot.pending=true;slot.time=frame;
         }
     }
     static void draw(VideoCanvas* self,uint32_t cx,uint32_t cy){
         drawSnapshot(self->snapshot(),cx,cy);
     }
 public:
+    // GUI-side diagnostic: share the existing immutable CPU preview image.
+    // Never block the graphics thread or request another readback.
+    bool tryAnalysisSample(uint64_t& serial,QImage& image,uint64_t& time)const{
+        std::unique_lock<std::mutex> lock(frameMutex_,std::try_to_lock);
+        if(!lock||latestFrame_.isNull()||serial==frameSerial_)return false;
+        serial=frameSerial_;image=latestFrame_;time=latestFrameTime_;return true;
+    }
     Snapshot snapshot() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return {layers_,canvasSize_,previewReuse_};
