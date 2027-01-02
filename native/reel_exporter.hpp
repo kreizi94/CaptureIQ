@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -16,7 +17,7 @@ namespace captureiq {
 // Single asynchronous encoder process. No ffmpeg starts while OBS outputs run.
 class ReelExporter : public QObject {
 public:
-    struct Job {QString raw,folder;uint64_t endNs{};std::vector<uint64_t> marks;bool keepRaw{true};};
+    struct Job {QString raw,folder;uint64_t endNs{};std::vector<uint64_t> marks;bool keepRaw{true};QString id;size_t nextClip{};};
 private:
     QProcess process_;
     std::deque<Job> queue_;
@@ -28,6 +29,19 @@ private:
     QString temporary_,final_,status_=QStringLiteral("Bereit"),ffmpeg_,ffprobe_;
     bool probe_{},verify_{},software_{},interrupted_{},stopping_{};
     QByteArray result_,errorDetails_;
+    QString queuePath_;
+    bool queueReady_{true};
+    bool persist(){
+        if(queuePath_.isEmpty())return true; // standalone test harness
+        QJsonArray rows;
+        auto add=[&](const Job& j){
+            QJsonArray marks;for(auto t:j.marks)marks.append(QString::number(qulonglong(t)));
+            rows.append(QJsonObject{{"raw",j.raw},{"folder",j.folder},{"end",QString::number(qulonglong(j.endNs))},{"marks",marks},{"keep",j.keepRaw},{"id",j.id},{"next",int(j.nextClip)}});
+        };
+        if(active_)add(*active_);for(const auto& j:queue_)add(j);
+        QSaveFile file(queuePath_);const auto bytes=QJsonDocument(rows).toJson(QJsonDocument::Compact);
+        return file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size()&&file.commit();
+    }
     static QString binary(const QString& name){
         for(const auto& root:{QStringLiteral("/opt/homebrew/bin"),QStringLiteral("/usr/local/bin")}){
             auto path=QDir(root).filePath(name);if(QFileInfo(path).isExecutable())return path;
@@ -37,6 +51,7 @@ private:
     void finish(bool success,const QString& message){
         if(!temporary_.isEmpty())QFile::remove(temporary_);
         temporary_.clear();final_.clear();active_.reset();ranges_.clear();index_=0;result_.clear();status_=message;
+        if(!persist()){queueReady_=false;status_+=QStringLiteral(" · Warteschlange konnte nicht gespeichert werden");}
         if(completed)completed(success);
     }
     void startProcess(const QString& program,const QStringList& args){
@@ -55,8 +70,11 @@ private:
         }
         const auto& range=ranges_[index_];const auto folder=QDir(active_->folder);
         if(!retry)software_=false;
-        const auto stem=QStringLiteral("Highlight_%1_%2_%3").arg(QFileInfo(active_->raw).completeBaseName()).arg(index_+1).arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+        const auto stem=QStringLiteral("Highlight_%1_%2_%3").arg(QFileInfo(active_->raw).completeBaseName()).arg(index_+1).arg(active_->id);
         final_=folder.filePath(stem+QStringLiteral(".mp4"));temporary_=folder.filePath(stem+QStringLiteral(".partial.mp4"));
+        // An existing final can be the result of a crash after atomic rename.
+        if(QFileInfo::exists(final_)){verify_=true;probe_=false;temporary_.clear();startProcess(ffprobe_,{"-v","error","-show_entries","stream=codec_type:format=duration","-of","json",final_});return;}
+        QFile::remove(temporary_);
         QString filter;
         for(int i=0;i<audios_;++i)filter+=QStringLiteral("[0:a:%1]").arg(i);
         if(audios_>1)filter+=QStringLiteral("amix=inputs=%1:duration=longest:normalize=0,").arg(audios_);
@@ -71,7 +89,11 @@ private:
     }
     void done(int code,QProcess::ExitStatus exit){
         if(stopping_||!active_)return;
-        if(interrupted_){interrupted_=false;finish(false,QStringLiteral("Export wegen aktiver OBS-Ausgabe abgebrochen · Rohdatei behalten"));return;}
+        if(interrupted_){
+            interrupted_=false;if(!temporary_.isEmpty())QFile::remove(temporary_);
+            temporary_.clear();final_.clear();queue_.push_front(std::move(*active_));active_.reset();
+            status_=QStringLiteral("Export pausiert · wartet auf freie OBS-Ausgabe");if(!persist())queueReady_=false;return;
+        }
         if(code!=0||exit!=QProcess::NormalExit){
             if(!probe_&&!verify_&&!software_){QFile::remove(temporary_);software_=true;startClip(true);return;}
             finish(false,QStringLiteral("Export fehlgeschlagen · Rohdatei behalten"));return;
@@ -87,7 +109,7 @@ private:
                 if(type=="audio")++audios_;
             }
             if(duration<=0)duration=json.value("format").toObject().value("duration").toString().toDouble();
-            ranges_=clipcore::planReels(active_->marks,active_->endNs,duration);index_=0;
+            ranges_=clipcore::planReels(active_->marks,active_->endNs,duration);index_=active_->nextClip;
             // Some requested marks may have expired from the rolling replay.
             // Do not remove the original if any candidate could not be located.
             for(auto mark:active_->marks)if(clipcore::planReels({mark},active_->endNs,duration).empty())active_->keepRaw=true;
@@ -103,10 +125,10 @@ private:
         }
         const double actual=checked.value("format").toObject().value("duration").toString().toDouble();
         const double expected=ranges_[index_].end-ranges_[index_].start;
-        if(v!=1||a!=1||std::abs(actual-expected)>0.5||!QFileInfo(temporary_).isFile()||QFileInfo(temporary_).size()==0||!QFile::rename(temporary_,final_)){
+        if(v!=1||a!=1||std::abs(actual-expected)>0.5||(!temporary_.isEmpty()&&(!QFileInfo(temporary_).isFile()||QFileInfo(temporary_).size()==0||!QFile::rename(temporary_,final_)))){
             finish(false,QStringLiteral("Reel konnte nicht gespeichert werden · Rohdatei behalten"));return;
         }
-        temporary_.clear();final_.clear();++index_;startClip();
+        temporary_.clear();final_.clear();++index_;active_->nextClip=index_;if(!persist()){queueReady_=false;status_=QStringLiteral("Warteschlange konnte nicht gespeichert werden · Rohdatei behalten");return;}startClip();
     }
 public:
     std::function<void(bool)> completed;
@@ -120,13 +142,29 @@ public:
     ~ReelExporter()override{stopping_=true;process_.disconnect(this);if(process_.state()!=QProcess::NotRunning){process_.kill();process_.waitForFinished(1500);}if(!temporary_.isEmpty())QFile::remove(temporary_);}
     bool available(){ffmpeg_=binary("ffmpeg");ffprobe_=binary("ffprobe");return !ffmpeg_.isEmpty()&&!ffprobe_.isEmpty();}
     bool busy()const{return active_.has_value()||!queue_.empty();}
-    bool canQueue()const{return queue_.size()+(active_?1:0)<4;}
-    bool enqueue(Job job){if(!canQueue())return false;queue_.push_back(std::move(job));status_=QStringLiteral("Export vorgemerkt · wartet auf freie OBS-Ausgabe");return true;}
+    void loadQueue(const QString& directory){
+        queuePath_=QDir(directory).filePath("reel-queue.json");
+        if(!QDir().mkpath(directory)){queueReady_=false;return;}
+        QFile f(queuePath_);if(!f.exists())return;
+        if(!f.open(QIODevice::ReadOnly)){queueReady_=false;return;}
+        QJsonParseError error;const auto doc=QJsonDocument::fromJson(f.readAll(),&error);
+        if(error.error!=QJsonParseError::NoError||!doc.isArray()){queueReady_=false;return;}
+        for(const auto row:doc.array()){
+            auto o=row.toObject();Job j;j.raw=o.value("raw").toString();j.folder=o.value("folder").toString();
+            j.endNs=o.value("end").toString().toULongLong();j.keepRaw=o.value("keep").toBool(true);j.id=o.value("id").toString();
+            j.nextClip=size_t(std::max(0,o.value("next").toInt()));
+            for(const auto mark:o.value("marks").toArray())j.marks.push_back(mark.toString().toULongLong());
+            if(!QFileInfo(j.raw).isAbsolute()||!QFileInfo(j.folder).isAbsolute()||!j.endNs||j.marks.empty()||QUuid(j.id).isNull()){queueReady_=false;queue_.clear();return;}
+            queue_.push_back(std::move(j));
+        }
+    }
+    bool canQueue()const{return queueReady_&&queue_.size()+(active_?1:0)<512;}
+    bool enqueue(Job job){if(!canQueue())return false;job.id=QUuid::createUuid().toString(QUuid::WithoutBraces);queue_.push_back(std::move(job));if(!persist()){queue_.pop_back();queueReady_=false;return false;}status_=QStringLiteral("Export vorgemerkt · wartet auf freie OBS-Ausgabe");return true;}
     QString status()const{return status_;}
     QString errorDetails()const{return QString::fromUtf8(errorDetails_); }
     void pump(bool allowed){
         if(active_){if(!allowed&&process_.state()!=QProcess::NotRunning&&!interrupted_){interrupted_=true;process_.kill();}return;}
-        if(queue_.empty()||!allowed||process_.state()!=QProcess::NotRunning)return;
+        if(!queueReady_||queue_.empty()||!allowed||process_.state()!=QProcess::NotRunning)return;
         active_=std::move(queue_.front());queue_.pop_front();
         if(!available()||!QFileInfo(active_->raw).isFile()||!QFileInfo(active_->folder).isDir()){
             finish(false,QStringLiteral("FFmpeg, Rohdatei oder Exportordner nicht verfügbar · Rohdatei behalten"));return;
