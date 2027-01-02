@@ -57,6 +57,7 @@
 #include <QScrollArea>
 #include <util/bmem.h>
 #include "export_settings.hpp"
+#include "highlight_worker.hpp"
 #ifndef CAPTUREIQ_BUILD
 #define CAPTUREIQ_BUILD 0
 #endif
@@ -64,7 +65,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.12.2-dev"
+#define CAPTUREIQ_VERSION "0.13.0-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
@@ -156,6 +157,58 @@ class ShortsDock final : public QWidget {
     captureiq::CoupledOutput outputs_;
     captureiq::LiveCamera camera_;
     QTimer* outputTimer_{};
+    QTimer* analysisTimer_{};
+    QLabel* analysisStatus_{};
+    captureiq::HighlightWorker analysis_;
+    uint64_t analysisSerial_{},analysisFirstTime_{},analysisMarkers_{};
+    bool analysisRunning_{};
+    void stopAnalysis(){
+        if(analysisTimer_)analysisTimer_->stop();
+        analysisRunning_=false;analysis_.stop();
+        if(analysisStatus_)analysisStatus_->hide();
+    }
+    bool startAnalysis(){
+#ifndef __APPLE__
+        return false;
+#else
+        if(analysisRunning_)return true;
+        if(!analysis_.start())return false;
+        analysisSerial_=analysisFirstTime_=analysisMarkers_=0;
+        analysisRunning_=true;analysisStatus_->show();analysisTimer_->start();
+        return true;
+#endif
+    }
+    void pollAnalysis(){
+        if(!analysisRunning_)return;
+        const auto stats=analysis_.stats();
+        if(stats.consecutiveErrors>=3){
+            blog(LOG_WARNING,"[CaptureIQ KI-Test] stopped after repeated Vision errors: %s",stats.lastError.c_str());
+            stopAnalysis();
+            analysisStatus_->setText(tr("KI-Test gestoppt: lokale Texterkennung fehlgeschlagen. Details im OBS-Log."));
+            analysisStatus_->show();
+            return;
+        }
+        if(stats.markers!=analysisMarkers_){
+            analysisMarkers_=stats.markers;
+            const auto time=stats.lastTimestamp;
+            const auto seconds=time>=analysisFirstTime_?double(time-analysisFirstTime_)/1e9:0.0;
+            blog(LOG_INFO,"[CaptureIQ KI-Test] %s at %.2f s (OBS frame time %llu ns)",
+                stats.lastKind==clipcore::HighlightKind::TeamWipe?"Team-Wipe-Kandidat":"Eliminierungs-Kandidat",
+                seconds,static_cast<unsigned long long>(time));
+        }
+        const bool available=ready_&&frontendReady_&&active_==Shorts&&dockTabActive_&&isVisible()&&preview_->isChecked();
+        if(available){
+            QImage image;uint64_t time=0;
+            if(canvases_[Shorts]->tryAnalysisSample(analysisSerial_,image,time)){
+                if(!analysisFirstTime_)analysisFirstTime_=time;
+                analysis_.submit(std::move(image),time);
+            }
+        }
+        analysisStatus_->setText(tr("KI-Test: %1 · %2 Kandidaten · %3 Bilder · %4 ms · %5 übersprungen · %6 Fehler")
+            .arg(available?tr("Aktiv"):tr("Warte auf Shorts-Vorschau"))
+            .arg(qulonglong(stats.markers)).arg(qulonglong(stats.samples))
+            .arg(stats.lastMs,0,'f',0).arg(qulonglong(stats.skipped)).arg(qulonglong(stats.errors)));
+    }
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
     QToolButton* preview_;
@@ -449,6 +502,18 @@ class ShortsDock final : public QWidget {
         exportHint->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
         exportLayout->addWidget(exportHint);exportLayout->addStretch();
         auto* exportTab=addPage(exportPage,tr("Export"));
+        auto* analysisPage=new QWidget(pages);
+        auto* aiLayout=new QVBoxLayout(analysisPage);
+        auto* aiToggle=new QCheckBox(tr("Warzone: Echtzeit-Highlight-Test aktivieren"),analysisPage);
+        aiToggle->setChecked(analysisRunning_);
+#ifndef __APPLE__
+        aiToggle->setEnabled(false);
+#endif
+        aiLayout->addWidget(aiToggle);
+        auto* aiHint=new QLabel(tr("Lokale Texterkennung aus der laufenden Shorts-Vorschau (max. 2 Bilder/s). Kandidaten werden im Dock gezählt und mit Zeitmarken im OBS-Log protokolliert. Keine Medienexporte, keine zusätzlichen Encoder. Fehlende HUD-Bereiche werden nicht erkannt. Der Test endet beim OBS-Neustart."),analysisPage);
+        aiHint->setWordWrap(true);
+        aiLayout->addWidget(aiHint);aiLayout->addStretch();
+        addPage(analysisPage,tr("KI-Test"));
         pages->setCurrentIndex(active_);
         auto* updates=new QPushButton(tr("Nach Updates suchen"),&dialog);
         manualUpdateButton_=updates;
@@ -512,6 +577,12 @@ class ShortsDock final : public QWidget {
                 recordMode_=clipcore::output_mode(recordModeBox->currentData().toInt());
                 replayMode_=clipcore::output_mode(replayModeBox->currentData().toInt());
             }
+            if(aiToggle->isChecked()&&!analysisRunning_){
+                if(!startAnalysis()){
+                    QMessageBox::warning(&dialog,tr("KI-Test"),tr("Die lokale Analyse konnte nicht gestartet werden."));
+                    aiToggle->setChecked(false);
+                }
+            }else if(!aiToggle->isChecked())stopAnalysis();
             applyResolution();requestSave();updateTools();updateStatus();dialog.accept();
         });
         const bool accepted=dialog.exec()==QDialog::Accepted;
@@ -1078,6 +1149,10 @@ public:
         });
         timer_=new QTimer(this);timer_->setInterval(1500);
         connect(timer_,&QTimer::timeout,this,[this]{refresh();});
+        analysisStatus_=new QLabel(this);analysisStatus_->setWordWrap(true);analysisStatus_->hide();
+        layout->addWidget(analysisStatus_);
+        analysisTimer_=new QTimer(this);analysisTimer_->setInterval(500);
+        connect(analysisTimer_,&QTimer::timeout,this,[this]{pollAnalysis();});
         outputTimer_=new QTimer(this);outputTimer_->setInterval(100);
         connect(outputTimer_,&QTimer::timeout,this,[this]{syncOutputs();});
         updateTools();
@@ -1203,7 +1278,7 @@ public:
         pending_=false;ready_=true;updateTools();syncExistingOutputs();
     }
     void pauseForCollection(){
-        ++collectionRevision_;
+        stopAnalysis();++collectionRevision_;
         outputTimer_->stop();camera_.shutdown();outputs_.shutdown();
         if(ready_){
             for(int mode=0;mode<2;++mode)savedJson_[mode]=serialize(mode);
@@ -1261,15 +1336,15 @@ public:
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: if(clipcore::follows_obs(replayMode_))outputs_.stopReplay();break;
         case OBS_FRONTEND_EVENT_RECORDING_PAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(true);break;
         case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(false);break;
-        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: ++collectionRevision_;frontendReady_=false;camera_.shutdown();outputs_.shutdown();break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: stopAnalysis();++collectionRevision_;frontendReady_=false;camera_.shutdown();outputs_.shutdown();break;
         case OBS_FRONTEND_EVENT_PROFILE_CHANGED: frontendReady_=frontendLoaded_;syncExistingOutputs();break;
         default:return;
         }
         syncOutputs();
         if(outputs_.busy()||camera_.busy())outputTimer_->start();
     }
-    ~ShortsDock() override{camera_.shutdown();outputs_.shutdown();stopUpdateCheck();}
-    void shutdown(){timer_->stop();outputTimer_->stop();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
+    ~ShortsDock() override{stopAnalysis();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();}
+    void shutdown(){stopAnalysis();timer_->stop();outputTimer_->stop();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();
