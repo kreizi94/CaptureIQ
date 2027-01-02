@@ -67,7 +67,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.13.1-dev"
+#define CAPTUREIQ_VERSION "0.13.2-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
@@ -164,7 +164,7 @@ class ShortsDock final : public QWidget {
     captureiq::HighlightWorker analysis_;
     captureiq::GameplaySampler gameplaySampler_;
     QString analysisSource_,analysisNames_;
-    clipcore::AnalysisRegion analysisRegion_=clipcore::AnalysisRegion::Left;
+    clipcore::AnalysisRegion analysisRegion_=clipcore::AnalysisRegion::MultiplayerFeed;
     int analysisFps_=1;
     uint64_t analysisSerial_{},analysisFirstTime_{},analysisMarkers_{},analysisFeedMarkers_{};
     bool analysisRunning_{};
@@ -179,7 +179,7 @@ class ShortsDock final : public QWidget {
 #else
         if(analysisRunning_)return true;
         std::vector<std::string> names;
-        if(!analysisSource_.isEmpty()&&(analysisRegion_==clipcore::AnalysisRegion::Left||analysisRegion_==clipcore::AnalysisRegion::Right)){
+        if(!analysisSource_.isEmpty()&&(analysisRegion_==clipcore::AnalysisRegion::Left||analysisRegion_==clipcore::AnalysisRegion::Right||analysisRegion_==clipcore::AnalysisRegion::MultiplayerFeed)){
             for(const auto& name:analysisNames_.split(',',Qt::SkipEmptyParts)){
                 if(names.size()>=8)break;
                 names.push_back(name.trimmed().toStdString());
@@ -193,6 +193,7 @@ class ShortsDock final : public QWidget {
         analysisRunning_=true;analysisStatus_->show();
         analysisTimer_->setInterval(analysisSource_.isEmpty()?500:250);
         analysisTimer_->start();
+        blog(LOG_INFO,"[CaptureIQ KI-Test] started: %s, region %d, %d fps",analysisSource_.isEmpty()?"preview":"gameplay",int(analysisRegion_),analysisSource_.isEmpty()?2:analysisFps_);
         return true;
 #endif
     }
@@ -557,6 +558,7 @@ class ShortsDock final : public QWidget {
         if(const auto i=aiSource->findData(analysisSource_);i>=0)aiSource->setCurrentIndex(i);
         aiForm->addRow(tr("Bildquelle"),aiSource);
         auto* aiRegion=new QComboBox(analysisPage);
+        aiRegion->addItem(tr("CoD Multiplayer – Killfeed links"),int(clipcore::AnalysisRegion::MultiplayerFeed));
         aiRegion->addItem(tr("Linker HUD-Bereich"),int(clipcore::AnalysisRegion::Left));
         aiRegion->addItem(tr("Rechter HUD-Bereich"),int(clipcore::AnalysisRegion::Right));
         aiRegion->addItem(tr("Bildmitte"),int(clipcore::AnalysisRegion::Center));
@@ -578,13 +580,13 @@ class ShortsDock final : public QWidget {
             aiSource->setEnabled(aiToggle->isChecked());
             aiRegion->setEnabled(source);aiRate->setEnabled(source);
             const auto region=clipcore::AnalysisRegion(aiRegion->currentData().toInt());
-            aiNames->setEnabled(source&&(region==clipcore::AnalysisRegion::Left||region==clipcore::AnalysisRegion::Right));
+            aiNames->setEnabled(source&&(region==clipcore::AnalysisRegion::Left||region==clipcore::AnalysisRegion::Right||region==clipcore::AnalysisRegion::MultiplayerFeed));
         };
         connect(aiToggle,&QCheckBox::toggled,analysisPage,[updateAiFields](bool){updateAiFields();});
         connect(aiSource,qOverload<int>(&QComboBox::currentIndexChanged),analysisPage,[updateAiFields](int){updateAiFields();});
         connect(aiRegion,qOverload<int>(&QComboBox::currentIndexChanged),analysisPage,[updateAiFields](int){updateAiFields();});
         updateAiFields();
-        auto* aiHint=new QLabel(tr("Nur bereits aktive Quellen werden analysiert. Gameplay benötigt einen kleinen zusätzlichen GPU-Ausschnitt; kein zusätzlicher Encoder. Bei seitlichem HUD können Spielernamen als weiterer Kandidat erkannt werden, noch nicht als bestätigter Kill. Shorts-Vergleich nutzt nur vorhandene Vorschaubilder (2 Bilder/s). Keine Medienexporte. Der Test endet beim OBS-Neustart; Änderungen starten den Test neu."),analysisPage);
+        auto* aiHint=new QLabel(tr("Nur bereits aktive Quellen werden analysiert. Gameplay benötigt einen kleinen zusätzlichen GPU-Ausschnitt; kein zusätzlicher Encoder. CoD Multiplayer: gezielter Killfeed links. Spielernamen werden mit Fehlertoleranz und Zeilenposition ausgewertet. Feed-Kandidaten sind keine bestätigten Kills. Shorts-Vergleich nutzt nur vorhandene Vorschaubilder (2 Bilder/s). Keine Medienexporte. Der Test endet beim OBS-Neustart; Änderungen starten den Test neu."),analysisPage);
         aiHint->setWordWrap(true);
         aiLayout->addWidget(aiHint);aiLayout->addStretch();
         addPage(analysisPage,tr("KI-Test"));
@@ -656,6 +658,10 @@ class ShortsDock final : public QWidget {
             const int fps=aiRate->currentData().toInt();
             const auto names=aiNames->text().trimmed();
             const bool changed=source!=analysisSource_||region!=analysisRegion_||fps!=analysisFps_||names!=analysisNames_;
+            if(aiToggle->isChecked()&&!source.isEmpty()&&region==clipcore::AnalysisRegion::MultiplayerFeed&&names.isEmpty()){
+                QMessageBox::warning(&dialog,tr("KI-Test"),tr("Für den Multiplayer-Killfeed bitte deinen Spielernamen eingeben."));
+                return;
+            }
             if(changed&&analysisRunning_)stopAnalysis();
             analysisSource_=source;analysisRegion_=region;analysisFps_=fps;analysisNames_=names;
             if(aiToggle->isChecked()&&!analysisRunning_){
