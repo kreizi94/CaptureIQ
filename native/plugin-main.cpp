@@ -60,11 +60,10 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.12.0-dev"
+#define CAPTUREIQ_VERSION "0.12.1-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
-#include "../src/performance.hpp"
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) {
@@ -144,10 +143,6 @@ class ShortsDock final : public QWidget {
     captureiq::CoupledOutput outputs_;
     captureiq::LiveCamera camera_;
     QTimer* outputTimer_{};
-    QTimer* performanceTimer_{};
-    clipcore::PerformanceMonitor performance_;
-    QLabel* performanceWarning_{};
-    bool performanceWarningVisible_{};
     QStackedWidget* stack_;
     captureiq::SourceList* layers_{};
     QToolButton* preview_;
@@ -668,36 +663,8 @@ class ShortsDock final : public QWidget {
     }
     void updateStatus(){
         if(!status_)return;
-        const auto text=tr("Live · Kamera: %1\nShorts · %2").arg(camera_.status(),outputs_.status(recordMode_==clipcore::OutputMode::Disabled,replayMode_==clipcore::OutputMode::Disabled));
-        if(status_->text()!=text)status_->setText(text);
+        status_->setText(tr("Live · Kamera: %1\nShorts · %2").arg(camera_.status(),outputs_.status(recordMode_==clipcore::OutputMode::Disabled,replayMode_==clipcore::OutputMode::Disabled)));
         updateTools();
-    }
-    void setPerformanceWarning(bool warning){
-        if(performanceWarningVisible_==warning)return;
-        performanceWarningVisible_=warning;
-        performanceWarning_->setVisible(warning);
-    }
-    void stopPerformanceMonitor(){
-        performanceTimer_->stop();performance_.reset();setPerformanceWarning(false);
-    }
-    void samplePerformance(){
-        if(!frontendReady_||!obs_frontend_streaming_active()){stopPerformanceMonitor();return;}
-        auto* video=obs_get_video();
-        if(!video){performance_.reset();setPerformanceWarning(false);return;}
-        const auto sample=performance_.sample({obs_get_total_frames(),obs_get_lagged_frames(),
-            video_output_get_total_frames(video),video_output_get_skipped_frames(video)});
-        if(sample.warning!=performanceWarningVisible_){
-            blog(sample.warning?LOG_WARNING:LOG_INFO,
-                 "[CaptureIQ] OBS performance %s (main video: rendering %.1f%%, encoding %.1f%%)",
-                 sample.warning?"warning":"recovered",sample.renderPercent,sample.encodePercent);
-            setPerformanceWarning(sample.warning);
-        }
-        if(sample.valid&&sample.warning)performanceWarning_->setToolTip(tr("OBS-Hauptvideo: Rendering %1 % · Kodierung %2 % im letzten Messintervall. Keine automatische Änderung der Ausgaben.")
-            .arg(sample.renderPercent,0,'f',1).arg(sample.encodePercent,0,'f',1));
-    }
-    void startPerformanceMonitor(){
-        if(!frontendReady_||!obs_frontend_streaming_active()||performanceTimer_->isActive())return;
-        performance_.reset();samplePerformance();performanceTimer_->start();
     }
     void editTransform(const QString& uuid){
         const int row=rowForUuid(uuid),v=videoIndex(row);
@@ -988,8 +955,6 @@ public:
         connect(tabs_,&QTabBar::currentChanged,this,[this](int mode){switchLayout(mode);});
         status_=new QLabel(tr("Aufnahme: Inaktiv · Replay: Inaktiv"),this);
         status_->setWordWrap(true);status_->setToolTip(tr("Aufnahme und Replay können automatisch, manuell oder deaktiviert sein. Audio stammt aus den OBS-Aufnahmespuren."));layout->addWidget(status_);
-        performanceWarning_=new QLabel(tr("OBS-Leistungswarnung · Statistik prüfen"),this);
-        performanceWarning_->setWordWrap(true);performanceWarning_->hide();layout->addWidget(performanceWarning_);
         connect(preview_,&QToolButton::toggled,this,[this](bool on){
             updatePreviewButton(on);syncPreview();
         });
@@ -997,8 +962,6 @@ public:
         connect(timer_,&QTimer::timeout,this,[this]{refresh();});
         outputTimer_=new QTimer(this);outputTimer_->setInterval(100);
         connect(outputTimer_,&QTimer::timeout,this,[this]{syncOutputs();});
-        performanceTimer_=new QTimer(this);performanceTimer_->setInterval(3000);
-        connect(performanceTimer_,&QTimer::timeout,this,[this]{samplePerformance();});
         updateTools();
     }
     void moveRow(int row,int delta){
@@ -1151,7 +1114,7 @@ public:
         syncPreview();
     }
     void frontendFinishedLoading(){
-        frontendLoaded_=true;frontendReady_=true;startPerformanceMonitor();
+        frontendLoaded_=true;frontendReady_=true;
         if(ready_)syncExistingOutputs();else finishCollection();
         updateTools();
     }
@@ -1161,15 +1124,13 @@ public:
         if(clipcore::follows_obs(replayMode_)&&obs_frontend_replay_buffer_active()&&!outputs_.replaying())outputEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
     }
     void syncOutputs(){
-        if(camera_.busy())camera_.tick(canvases_[Live]->snapshot());
-        outputs_.tick(outputs_.busy()?canvases_[Shorts]->snapshot():VideoCanvas::SnapshotPtr{});
+        camera_.tick(canvases_[Live]->snapshot());
+        outputs_.tick(canvases_[Shorts]->snapshot());
         updateStatus();
         if(!outputs_.busy()&&!camera_.busy()){outputTimer_->stop();applyResolution();}
     }
     void outputEvent(obs_frontend_event event){
         switch(event){
-        case OBS_FRONTEND_EVENT_STREAMING_STARTED: startPerformanceMonitor();return;
-        case OBS_FRONTEND_EVENT_STREAMING_STOPPED: stopPerformanceMonitor();return;
         case OBS_FRONTEND_EVENT_RECORDING_STARTED:
             if(ready_&&frontendReady_&&clipcore::follows_obs(recordMode_)&&!outputs_.recording()){applyResolution();outputs_.startRecording(canvases_[Shorts]->snapshot(),requestedRate(Shorts));}
             break;
@@ -1182,15 +1143,15 @@ public:
         case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED: if(clipcore::follows_obs(replayMode_))outputs_.stopReplay();break;
         case OBS_FRONTEND_EVENT_RECORDING_PAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(true);break;
         case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED: if(clipcore::follows_obs(recordMode_))outputs_.pauseRecording(false);break;
-        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: stopPerformanceMonitor();++collectionRevision_;frontendReady_=false;camera_.shutdown();outputs_.shutdown();break;
-        case OBS_FRONTEND_EVENT_PROFILE_CHANGED: frontendReady_=frontendLoaded_;startPerformanceMonitor();syncExistingOutputs();break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGING: ++collectionRevision_;frontendReady_=false;camera_.shutdown();outputs_.shutdown();break;
+        case OBS_FRONTEND_EVENT_PROFILE_CHANGED: frontendReady_=frontendLoaded_;syncExistingOutputs();break;
         default:return;
         }
         syncOutputs();
         if(outputs_.busy()||camera_.busy())outputTimer_->start();
     }
     ~ShortsDock() override{camera_.shutdown();outputs_.shutdown();stopUpdateCheck();}
-    void shutdown(){timer_->stop();outputTimer_->stop();stopPerformanceMonitor();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
+    void shutdown(){timer_->stop();outputTimer_->stop();camera_.shutdown();outputs_.shutdown();stopUpdateCheck();for(auto* c:canvases_)c->shutdown();}
 protected:
     void showEvent(QShowEvent* e) override{
         QWidget::showEvent(e);refresh();timer_->start();
