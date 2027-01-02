@@ -67,7 +67,7 @@
 #define CAPTUREIQ_BUILD_ATTEMPT 0
 #endif
 #ifndef CAPTUREIQ_VERSION
-#define CAPTUREIQ_VERSION "0.13.2-dev"
+#define CAPTUREIQ_VERSION "0.13.3-dev"
 #endif
 #include "../src/source_selection.hpp"
 #include "../src/output_mode.hpp"
@@ -142,6 +142,29 @@ class ShortsDock final : public QWidget {
     int active_=Shorts;
     QString exportConfigPath_;
     captureiq::ExportSettings exportSettings_;
+    void openContentDirectory(const QString& path,bool createDefault=false){
+        if(path.isEmpty()||!QDir::isAbsolutePath(path)){
+            QMessageBox::information(this,tr("Content-Ordner"),tr("Es ist noch kein gültiger Ordner eingestellt."));return;
+        }
+        if(createDefault&&!QFileInfo(path).isDir()&&path==captureiq::defaultExportDirectory())QDir().mkpath(path);
+        if(!QFileInfo(path).isDir()){
+            QMessageBox::warning(this,tr("Content-Ordner"),tr("Ordner nicht verfügbar:\n%1").arg(path));return;
+        }
+        if(!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+            QMessageBox::warning(this,tr("Content-Ordner"),tr("Ordner konnte nicht geöffnet werden:\n%1").arg(path));
+    }
+    void openShortsDirectory(){
+        QString directory;
+        if(auto* config=obs_frontend_get_profile_config()){
+            const auto value=[&](const char* section,const char* key){return QString::fromUtf8(config_get_string(config,section,key));};
+            const bool advanced=value("Output","Mode").compare("Advanced",Qt::CaseInsensitive)==0;
+            directory=advanced?value("AdvOut","RecFilePath"):value("SimpleOutput","FilePath");
+        }
+        if(directory.isEmpty()||!QDir::isAbsolutePath(directory)){
+            openContentDirectory(QString());return;
+        }
+        openContentDirectory(QDir(directory).filePath("CaptureIQ Shorts"));
+    }
     void loadExportSettings(){
         char* path=obs_module_config_path("export-settings.json");
         if(!path)return;
@@ -1190,6 +1213,21 @@ public:
         settingsButton_->setIcon(settingsIcon);settingsButton_->setIconSize(QSize(16,16));settingsButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
         sourceTools->addWidget(settingsButton_);
         connect(settingsButton_,&QToolButton::clicked,this,[this]{showSettings();});
+        auto* contentButton=new QToolButton(sourceTools);
+        contentButton->setAutoRaise(true);
+        contentButton->setIcon(style()->standardIcon(QStyle::SP_DirOpenIcon));
+        contentButton->setIconSize(QSize(16,16));
+        contentButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        contentButton->setToolTip(tr("Content-Ordner öffnen"));
+        contentButton->setAccessibleName(tr("Content-Ordner öffnen"));
+        auto* contentMenu=new QMenu(contentButton);
+        auto* exports=contentMenu->addAction(tr("Fertige Videos und XML-Dateien"));
+        auto* shorts=contentMenu->addAction(tr("Shorts-Aufnahmen und Replays"));
+        contentButton->setMenu(contentMenu);contentButton->setPopupMode(QToolButton::MenuButtonPopup);
+        connect(contentButton,&QToolButton::clicked,this,[this]{openContentDirectory(exportSettings_.directory,true);});
+        connect(exports,&QAction::triggered,this,[this]{openContentDirectory(exportSettings_.directory,true);});
+        connect(shorts,&QAction::triggered,this,[this]{openShortsDirectory();});
+        sourceTools->addWidget(contentButton);
         layout->addWidget(sourceTools);
         manualRow_=new QWidget(this);
         auto* manualLayout=new QHBoxLayout(manualRow_);manualLayout->setContentsMargins(0,0,0,0);manualLayout->setSpacing(4);
