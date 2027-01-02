@@ -5,6 +5,7 @@
 #include <obs-frontend-api.h>
 #include <QDir>
 #include <QFileInfo>
+#include <QUuid>
 #include <vector>
 #include <chrono>
 
@@ -126,6 +127,7 @@ private:
     };
     Slot recording_,replay_;
     bool automaticReels_{};
+    QString contentDirectory_;
     obs_canvas_t* canvas_{};
     obs_source_t* source_{};
     PortraitComposition* composition_{};
@@ -174,28 +176,23 @@ private:
         if(!recording_.output&&!replay_.output)clearCanvas();
         return false;
     }
-    // Keep CaptureIQ files together with the configured OBS destination, but
-    // isolated so neither OBS nor a split/replay can overwrite the other.
-    static bool configurePath(obs_data_t* data,bool replay){
-        auto directory=str(obs_data_get_string(data,"directory"));
-        const auto path=str(obs_data_get_string(data,"path"));
-        if(!replay&&!path.isEmpty())directory=QFileInfo(path).absolutePath();
-        if(directory.isEmpty())return false;
-        const auto target=QDir(directory).filePath("CaptureIQ Shorts");
-        if(!QDir().mkpath(target))return false;
-        set(data,"directory",target);
-        if(!replay){
-            if(path.isEmpty())return false;
-            const QFileInfo original(path);
-            QString filename=original.fileName();
-            if(filename.isEmpty())return false;
-            QString candidate=QDir(target).filePath(filename);
-            for(int i=1;QFileInfo::exists(candidate);++i){
-                candidate=QDir(target).filePath(original.completeBaseName()+QString("-%1").arg(i)+"."+original.suffix());
-            }
+    // All new private outputs use the selected content folder. Distinct,
+    // UUID-prefixed names prevent collision with OBS or existing media.
+    bool configurePath(obs_data_t* data,bool replay){
+        if(contentDirectory_.isEmpty()||!QDir::isAbsolutePath(contentDirectory_)||!QDir().mkpath(contentDirectory_))return false;
+        const auto target=QDir(contentDirectory_);
+        set(data,"directory",target.absolutePath());
+        const auto token=QUuid::createUuid().toString(QUuid::Id128);
+        if(replay){
+            set(data,"format",QStringLiteral("CaptureIQ-Replay-")+token+QStringLiteral("-%CCYY-%MM-%DD_%hh-%mm-%ss"));
+        }else{
+            const QFileInfo original(str(obs_data_get_string(data,"path")));
+            if(original.fileName().isEmpty()||original.suffix().isEmpty())return false;
+            const auto candidate=target.filePath(QStringLiteral("CaptureIQ-Recording-")+token+QStringLiteral("-")+original.fileName());
+            if(QFileInfo::exists(candidate))return false;
             set(data,"path",candidate);
-            obs_data_set_bool(data,"allow_overwrite",false);
         }
+        obs_data_set_bool(data,"allow_overwrite",false);
         return true;
     }
     bool start(Slot& slot,bool replay,VideoCanvas::Snapshot snapshot,clipcore::FrameRate requested){
@@ -377,6 +374,7 @@ public:
         std::lock_guard<std::mutex> lock(replay_.savedMutex);std::vector<SavedReplay> out;out.swap(replay_.saved);return out;
     }
     void setAutomaticReels(bool value){automaticReels_=value;}
+    void setContentDirectory(const QString& path){contentDirectory_=path;}
     uint64_t replayClock()const{return replay_.lastVideoEnd.load();}
     bool replayWriting()const{return replay_.writing.load();}
     bool saveReplay(){
