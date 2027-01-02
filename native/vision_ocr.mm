@@ -30,7 +30,11 @@ OcrResult recognizeHud(const QImage& source){
             if(result.ok){
                 for(VNRecognizedTextObservation* observation in request.results){
                     VNRecognizedText* top=[[observation topCandidates:1] firstObject];
-                    if(top.confidence>=0.5f&&top.string.UTF8String)result.lines.emplace_back(top.string.UTF8String);
+                    if(top.confidence>=0.5f&&top.string.UTF8String){
+                        result.lines.emplace_back(top.string.UTF8String);
+                        const CGRect b=observation.boundingBox;
+                        result.boxes.push_back({top.string.UTF8String,b.origin.x,1.0-b.origin.y-b.size.height,b.size.width,b.size.height});
+                    }
                 }
             }
         } @catch(NSException* exception) {
