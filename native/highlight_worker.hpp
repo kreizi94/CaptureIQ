@@ -24,6 +24,7 @@ private:
     Sample sample_;
     Stats stats_;
     std::vector<std::string> names_;
+    std::vector<uint64_t> marks_;
     void run(){
         clipcore::PlayerFeedGate feed(names_);
         clipcore::HighlightGate gate;
@@ -46,6 +47,7 @@ private:
                 busy_=false;++stats_.samples;stats_.lastMs=ms;
                 if(!result.ok){++stats_.errors;++stats_.consecutiveErrors;stats_.lastError=result.error;}
                 else stats_.consecutiveErrors=0;
+                if(feedCount||kind!=clipcore::HighlightKind::None){if(marks_.size()>=2048)marks_.erase(marks_.begin());marks_.push_back(sample.time);}
                 if(feedCount){stats_.feedMarkers+=feedCount;stats_.lastFeedTimestamp=sample.time;}
                 if(kind!=clipcore::HighlightKind::None){
                     ++stats_.markers;stats_.lastKind=kind;stats_.lastTimestamp=sample.time;
@@ -57,7 +59,7 @@ public:
     ~HighlightWorker(){stop();}
     bool start(std::vector<std::string> names={}){
         if(thread_.joinable())return true;
-        stopping_=false;stats_={};names_=std::move(names);
+        stopping_=false;stats_={};marks_.clear();names_=std::move(names);
         try{thread_=std::thread([this]{run();});return true;}catch(...){return false;}
     }
     bool readyForSample(){
@@ -71,6 +73,7 @@ public:
         sample_={std::move(image),time};pending_=true;
         lock.unlock();cv_.notify_one();return true;
     }
+    std::vector<uint64_t> takeMarkers(){std::lock_guard<std::mutex> lock(mutex_);std::vector<uint64_t> result;result.swap(marks_);return result;}
     Stats stats(){
         std::lock_guard<std::mutex> lock(mutex_);return stats_;
     }
